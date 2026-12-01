@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rag-ingestion"
+version = "0.1.0"
+description = "Configurable, pluggable document ingestion for RAG applications"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.23",
+    "PyYAML>=6",
+    "langchain-text-splitters>=0.3.0",
+]
+
+[project.scripts]
+rag-ingestion-desktop = "rag_ingestion.desktop:main"
+
+[project.optional-dependencies]
+documents = [
+    "pypdf>=3",
+    "python-docx>=0.8.11",
+    "beautifulsoup4>=4.12",
+]
+ocr = [
+    "pymupdf>=1.22",
+    "pytesseract>=0.3.10",
+    "Pillow>=9",
+]
+openai = ["openai>=1"]
+semantic = ["sentence-transformers>=2.6"]
+all = [
+    "pypdf>=3",
+    "python-docx>=0.8.11",
+    "beautifulsoup4>=4.12",
+    "pymupdf>=1.22",
+    "pytesseract>=0.3.10",
+    "Pillow>=9",
+    "openai>=1",
+    "sentence-transformers>=2.6",
+]
+
+[tool.setuptools.packages.find]
+include = ["rag_ingestion*"]

@@ -1,0 +1,394 @@
+import json
+import hashlib
+import re
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from rag_ingestion import Document, IngestionConfig, NumpyStore, RAGEngine
+from rag_ingestion.chunking import chunk_json_document, chunk_text
+from rag_ingestion.cleaning import clean_text, normalized_content
+from rag_ingestion.embeddings import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
+from rag_ingestion.loaders import load_document
+from rag_ingestion.models import EmptyDocumentError, IndexPersistenceError, IngestionError
+from rag_ingestion.desktop import process_ingestion_queue
+from rag_ingestion.semantic_search import SemanticSearch
+
+
+class TestEmbedder:
+    def __init__(self, dimensions=16):
+        self.dimensions = dimensions
+
+    def embed(self, texts):
+        vectors = np.zeros((len(texts), self.dimensions), dtype=np.float32)
+        for row, text in enumerate(texts):
+            for token in re.findall(r"\w+", text.lower()):
+                index = int(hashlib.sha256(token.encode("utf-8")).hexdigest(), 16) % self.dimensions
+                vectors[row, index] += 1
+        return vectors
+
+
+class CountingEmbedder:
+    def __init__(self):
+        self.calls = []
+
+    def embed(self, texts):
+        self.calls.append(list(texts))
+        return TestEmbedder(dimensions=16).embed(texts)
+
+
+class CountingStore(NumpyStore):
+    def __init__(self, path=None):
+        super().__init__(path)
+        self.save_calls = 0
+
+    def save(self):
+        self.save_calls += 1
+        super().save()
+
+
+class IngestionTests(unittest.TestCase):
+    def test_document_exposes_json_output_with_text_and_metadata(self):
+        document = Document(
+            text="Extracted document text",
+            source="guide.pdf",
+            metadata={"extension": ".pdf", "page_count": 2},
+        )
+
+        payload = json.loads(document.to_json())
+
+        self.assertEqual(payload["text"], "Extracted document text")
+        self.assertEqual(payload["source"], "guide.pdf")
+        self.assertEqual(payload["metadata"]["page_count"], 2)
+
+    def test_advanced_cleaning_normalizes_unicode_and_invisible_controls(self):
+        source = "\ufeff  Ｆｕｌｌ\u00a0width\ttext\u200b\r\nsecond\u2028line\x00\ufffd"
+
+        self.assertEqual(clean_text(source), "Full width text\nsecond\nline")
+
+    def test_advanced_cleaning_preserves_language_joiners_case_and_punctuation(self):
+        source = "Keep Case! Don’t remove punctuation. 👩‍💻 فارسی‌زبان"
+        cleaned = clean_text(source)
+
+        self.assertEqual(cleaned, source)
+        self.assertEqual(normalized_content(cleaned), normalized_content(source))
+
+    def test_advanced_cleaning_limits_blank_lines_and_validates_input(self):
+        self.assertEqual(clean_text("  first \t \n\n\n second  "), "first\n\nsecond")
+        with self.assertRaises(TypeError):
+            clean_text(b"not decoded text")
+
+    def test_ingest_batches_embeddings_and_saves_once(self):
+        config = IngestionConfig(
+            chunk_size=16,
+            chunk_overlap=2,
+            embedding_batch_size=2,
+            backoff_seconds=0,
+        )
+        embedder = CountingEmbedder()
+        store = CountingStore()
+        engine = RAGEngine(embedder, store, config)
+
+        count = engine.ingest_documents(
+            [
+                Document("one two three four five six", "first"),
+                Document("seven eight nine ten eleven twelve", "second"),
+            ]
+        )
+
+        self.assertGreater(count, 2)
+        self.assertTrue(all(len(batch) <= 2 for batch in embedder.calls))
+        self.assertEqual(len(embedder.calls), (count + 1) // 2)
+        self.assertEqual(store.save_calls, 1)
+
+    def test_search_returns_top_k_without_full_sort_path(self):
+        store = NumpyStore()
+        chunks = [Document("a", str(i)) for i in range(5)]
+        from rag_ingestion.models import Chunk
+
+        store.add(
+            [Chunk(str(i), doc.text, {"source": doc.source}) for i, doc in enumerate(chunks)],
+            np.asarray([[1, 0], [0, 1], [0.8, 0.2], [0.2, 0.8], [-1, 0]], dtype=np.float32),
+        )
+        hits = store.search(np.asarray([1, 0], dtype=np.float32), 2)
+        self.assertEqual([hit.chunk.id for hit in hits], ["0", "2"])
+
+    def test_ingest_paths_supports_csv_and_rejects_empty_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            csv_path = Path(folder) / "rows.csv"
+            csv_path.write_text("name,city\nAda,London\n", encoding="utf-8")
+            document = load_document(str(csv_path))
+            self.assertIn("Ada | London", document.text)
+
+            empty_path = Path(folder) / "empty.md"
+            empty_path.write_text("", encoding="utf-8")
+            with self.assertRaises(EmptyDocumentError):
+                load_document(str(empty_path))
+
+    def test_docx_html_and_corrupt_pdf_loaders(self):
+        try:
+            from docx import Document as WordDocument
+            import pypdf
+            import bs4
+        except ImportError:
+            self.skipTest("optional document loader dependencies are not installed")
+        with tempfile.TemporaryDirectory() as folder:
+            docx_path = Path(folder) / "guide.docx"
+            word_document = WordDocument()
+            word_document.add_paragraph("DOCX loader content")
+            word_document.save(str(docx_path))
+            self.assertIn("DOCX loader content", load_document(str(docx_path)).text)
+
+            html_path = Path(folder) / "page.html"
+            html_path.write_text(
+                "<html><script>hidden</script><body><p>Visible content</p></body></html>",
+                encoding="utf-8",
+            )
+            html_text = load_document(str(html_path)).text
+            self.assertIn("Visible content", html_text)
+            self.assertNotIn("hidden", html_text)
+
+            corrupt_pdf = Path(folder) / "corrupt.pdf"
+            corrupt_pdf.write_bytes(b"not a pdf")
+            with self.assertRaises(IngestionError):
+                load_document(str(corrupt_pdf))
+
+    def test_scanned_pdf_uses_ocr_or_reports_missing_tesseract(self):
+        try:
+            import fitz
+            import pypdf
+        except ImportError:
+            self.skipTest("optional PDF/OCR dependencies are not installed")
+        with tempfile.TemporaryDirectory() as folder:
+            source = fitz.open()
+            page = source.new_page()
+            page.insert_text((72, 72), "OCR sample words")
+            text_pdf = Path(folder) / "text.pdf"
+            source.save(str(text_pdf))
+            self.assertIn("OCR sample", load_document(str(text_pdf)).text)
+            pixmap = page.get_pixmap(dpi=200)
+            image_pdf = fitz.open()
+            image_page = image_pdf.new_page(width=pixmap.width, height=pixmap.height)
+            image_page.insert_image(image_page.rect, pixmap=pixmap)
+            pdf_path = Path(folder) / "scan.pdf"
+            image_pdf.save(str(pdf_path))
+            image_pdf.close()
+            source.close()
+
+            config = IngestionConfig(ocr_scanned_pdfs=True)
+            try:
+                document = load_document(str(pdf_path), config)
+            except IngestionError as exc:
+                self.assertIn("OCR failed", str(exc))
+            else:
+                self.assertIn("OCR sample", document.text)
+
+    def test_yaml_config_is_overridden_by_environment(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config_path = Path(folder) / "config.yaml"
+            config_path.write_text("chunk_size: 500\nembed_model: hash\n", encoding="utf-8")
+            config = IngestionConfig.from_yaml(
+                str(config_path),
+                environ={"RAG_CHUNK_SIZE": "320", "RAG_INDEX_PATH": "indexes/test.npz"},
+            )
+            self.assertEqual(config.chunk_size, 320)
+            self.assertEqual(config.index_path, Path("indexes/test.npz"))
+
+    def test_chunk_separator_hierarchy_can_be_configured(self):
+        config = IngestionConfig.from_mapping(
+            {
+                "chunk_size": 30,
+                "chunk_overlap": 3,
+                "chunk_separators": ["\n\n", "\n", ". ", " "],
+            }
+        )
+        chunks = chunk_text(
+            "First sentence ends here. Second sentence ends here.",
+            size=config.chunk_size,
+            overlap=config.chunk_overlap,
+            separators=config.chunk_separators,
+        )
+
+        self.assertEqual(config.chunk_separators[-1], "")
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= config.chunk_size for chunk in chunks))
+
+    def test_chunk_separators_reject_invalid_empty_separator_position(self):
+        with self.assertRaisesRegex(ValueError, "only allowed as the final fallback"):
+            IngestionConfig(chunk_separators=["", "\n"])
+
+    def test_embedding_and_llm_failures_retry_with_configured_attempts(self):
+        class FlakyEmbedder:
+            def __init__(self):
+                self.attempts = 0
+
+            def embed(self, texts):
+                self.attempts += 1
+                if self.attempts < 3:
+                    raise RuntimeError("temporary API failure")
+                return TestEmbedder(dimensions=8).embed(texts)
+
+        config = IngestionConfig(max_retries=3, backoff_seconds=0)
+        embedder = FlakyEmbedder()
+        engine = RAGEngine(embedder, NumpyStore(), config)
+        engine.ingest_text("retry test text", source="retry")
+        self.assertEqual(embedder.attempts, 3)
+
+        llm_attempts = []
+
+        def flaky_llm(messages):
+            llm_attempts.append(messages)
+            if len(llm_attempts) < 3:
+                raise RuntimeError("temporary LLM API failure")
+            return "retried successfully"
+
+        result = engine.answer("retry test", flaky_llm)
+        self.assertEqual(result["answer"], "retried successfully")
+        self.assertEqual(len(llm_attempts), 3)
+
+    def test_from_config_uses_configured_index_and_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data_dir = root / "docs"
+            data_dir.mkdir()
+            (data_dir / "one.md").write_text("configured path text", encoding="utf-8")
+            config = IngestionConfig(
+                data_dir=data_dir,
+                index_path=root / "index.npz",
+                backoff_seconds=0,
+            )
+            engine = RAGEngine.from_config(config, embedder=TestEmbedder())
+            self.assertEqual(engine.ingest_directory(), 1)
+            self.assertTrue((root / "index.npz").exists())
+
+    def test_default_embedding_model_encodes_normalized_vectors(self):
+        class FakeModel:
+            def __init__(self, model_name, device=None):
+                self.model_name = model_name
+                self.encode_options = None
+
+            def encode(self, texts, **kwargs):
+                self.encode_options = kwargs
+                return np.asarray([[0.6, 0.8] for _ in texts], dtype=np.float32)
+
+        model = FakeModel(DEFAULT_EMBEDDING_MODEL)
+        sentence_transformers = types.ModuleType("sentence_transformers")
+        sentence_transformers.SentenceTransformer = lambda model_name, device=None: model
+        with patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}):
+            embedder = SentenceTransformerEmbedder()
+            vectors = embedder.embed(["remote work"])
+
+        self.assertEqual(vectors.shape, (1, 2))
+        self.assertTrue(model.encode_options["normalize_embeddings"])
+
+    def test_desktop_worker_continues_after_a_file_fails(self):
+        class FakeEngine:
+            def ingest_paths(self, paths):
+                if paths[0] == "bad.txt":
+                    raise ValueError("invalid test document")
+                return 3
+
+        events = []
+        process_ingestion_queue(["good.txt", "bad.txt", "also-good.txt"], FakeEngine, events.append)
+
+        results = [event for event in events if event["type"] in ("file_done", "file_error")]
+        self.assertEqual([event["type"] for event in results], ["file_done", "file_error", "file_done"])
+        self.assertEqual(events[-1], {"type": "complete", "added_chunks": 6, "failed_files": 1})
+
+    def test_semantic_search_can_match_paraphrased_wording(self):
+        class ConceptEmbedder:
+            def embed(self, texts):
+                vectors = []
+                for text in texts:
+                    normalized = text.lower()
+                    if "remote work" in normalized or "work from home" in normalized:
+                        vectors.append([1.0, 0.0])
+                    else:
+                        vectors.append([0.0, 1.0])
+                return np.asarray(vectors, dtype=np.float32)
+
+        search = SemanticSearch(
+            embedder=ConceptEmbedder(),
+            config=IngestionConfig(chunk_size=100, chunk_overlap=10, backoff_seconds=0),
+            store=NumpyStore(),
+        )
+        search.add_text("This role allows remote work.", source="policy")
+
+        hits = search.search("Can I work from home?", k=1)
+
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].chunk.metadata["source"], "policy")
+
+    def test_atomic_save_preserves_previous_index_if_write_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "index.npz"
+            store = NumpyStore(str(path))
+            from rag_ingestion.models import Chunk
+
+            store.add_and_save([Chunk("old", "kept", {})], np.asarray([[1, 0]], dtype=np.float32))
+            original_bytes = path.read_bytes()
+
+            import rag_ingestion.store as store_module
+
+            original_save = store_module.np.savez_compressed
+            store_module.np.savez_compressed = lambda *args, **kwargs: (_ for _ in ()).throw(
+                OSError("simulated write failure")
+            )
+            try:
+                with self.assertRaises(IndexPersistenceError):
+                    store.add_and_save(
+                        [Chunk("new", "not persisted", {})],
+                        np.asarray([[0, 1]], dtype=np.float32),
+                    )
+            finally:
+                store_module.np.savez_compressed = original_save
+            self.assertEqual(path.read_bytes(), original_bytes)
+            self.assertEqual([chunk.id for chunk in NumpyStore(str(path)).chunks], ["old"])
+            self.assertEqual([chunk.id for chunk in store.chunks], ["old"])
+
+    def test_chunker_never_exceeds_size(self):
+        chunks = chunk_text("abcdefghijklmno\n\nshort", size=8, overlap=2)
+        self.assertTrue(chunks)
+        self.assertTrue(all(len(chunk) <= 8 for chunk in chunks))
+
+    def test_recursive_splitter_applies_overlap_on_character_fallback(self):
+        chunks = chunk_text(
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            size=16,
+            overlap=5,
+        )
+
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertEqual(chunks[0][-5:], chunks[1][:5])
+
+    def test_recursive_splitter_chunks_json_text_not_json_envelope(self):
+        document = Document(
+            text="First paragraph with several words.\n\nSecond paragraph with several words.",
+            source="guide.md",
+            metadata={"extension": ".md"},
+        )
+
+        chunks = chunk_json_document(document.to_json(), size=24, overlap=4)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 24 for chunk in chunks))
+        combined = " ".join(chunks)
+        self.assertIn("First paragraph", combined)
+        self.assertIn("Second paragraph", combined)
+        self.assertNotIn('"metadata"', combined)
+        self.assertNotIn("guide.md", combined)
+
+    def test_json_splitter_rejects_invalid_document_payload(self):
+        with self.assertRaisesRegex(ValueError, "valid JSON"):
+            chunk_json_document("{not json}", size=20, overlap=2)
+        with self.assertRaisesRegex(ValueError, "string `text` field"):
+            chunk_json_document('{"source": "doc"}', size=20, overlap=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

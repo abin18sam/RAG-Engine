@@ -1,0 +1,23 @@
+data_dir: data
+index_path: storage/rag_index.npz
+chunk_size: 800
+chunk_overlap: 120
+chunk_separators:
+  - "\n\n"
+  - "\n"
+  - ". "
+  - "? "
+  - "! "
+  - " "
+  - ""
+embedding_batch_size: 64
+embed_model: sentence-transformers/all-mpnet-base-v2
+llm_model: ""
+api_base_url: null
+api_key_env: OPENAI_API_KEY
+top_k: 5
+max_retries: 3
+backoff_seconds: 0.5
+ocr_scanned_pdfs: false
+ocr_language: eng
+log_level: INFO
