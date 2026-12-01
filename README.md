@@ -1,0 +1,172 @@
+# RAG Engine
+
+A configurable Python project for preparing local documents for retrieval-
+augmented generation (RAG). It includes document ingestion, chunk embeddings,
+vector search, and an optional LLM answer step. The embedding model and LLM are
+separate: `all-mpnet-base-v2` turns text into vectors; it does not generate
+answers.
+
+## End-to-end workflow
+
+```text
+TXT / Markdown / PDF / DOCX / HTML / CSV
+    -> extract text (optional OCR for scanned PDFs)
+    -> clean and deduplicate documents
+    -> serialize document content as JSON in memory
+    -> recursively split text into overlapping chunks
+    -> batch-embed chunks with Sentence Transformers
+    -> persist vectors and chunk metadata in a NumPy index
+    -> embed a query and retrieve the closest chunks
+    -> optionally send retrieved context to an LLM for an answer
+```
+
+Ingestion, retrieval, and answer generation are separate steps. You can use
+retrieval without an LLM, provide your own embedder, or configure an
+OpenAI-compatible LLM for grounded answers.
+
+## Project structure
+
+| Path | Purpose |
+| --- | --- |
+| `rag_ingestion/loaders.py` | Extract text and metadata from supported file types |
+| `rag_ingestion/cleaning.py` | Normalize Unicode, controls, and whitespace |
+| `rag_ingestion/chunking.py` | Recursive, configurable text splitting |
+| `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
+| `rag_ingestion/store.py` | Persistent NumPy vector index and similarity search |
+| `rag_ingestion/engine.py` | Orchestrate ingestion, retrieval, and optional answers |
+| `rag_ingestion/semantic_search.py` | Search facade accepting a caller-provided embedder |
+| `rag_ingestion/llm.py` | Optional OpenAI-compatible chat adapter |
+| `rag_ingestion/desktop.py` | Tkinter uploader for ingesting files |
+| `rag_ingestion/config.example.yaml` | Example configuration |
+| `tests/test_ingestion.py` | Automated tests for the ingestion and retrieval workflow |
+
+This repository contains the application code and tests, not your input
+documents, generated vector index, API credentials, or downloaded model files.
+
+Document text is split with LangChain's `RecursiveCharacterTextSplitter`.
+It reads the `text` field from the document JSON representation and prefers
+paragraph, line, sentence, then word boundaries before falling back to
+characters. Chunk size and overlap are measured in characters. The splitter
+settings are configurable through `chunk_size`, `chunk_overlap`, and
+`chunk_separators` in YAML or `IngestionConfig`; the empty separator must be
+last so oversized unbroken text can still be split.
+
+## Install
+
+```powershell
+python -m pip install -e .
+```
+
+If installing dependencies manually, install the splitter with:
+
+```powershell
+python -m pip install -U langchain-text-splitters
+```
+
+Install loaders as needed:
+
+```powershell
+python -m pip install -e ".[documents]"
+python -m pip install -e ".[ocr]"
+python -m pip install -e ".[openai]"
+```
+
+OCR needs the Tesseract executable installed separately and available on `PATH`.
+If scanned-PDF OCR is enabled but dependencies or Tesseract are unavailable, the
+loader raises a clear error rather than silently indexing an empty file.
+
+## Configure
+
+Start with `rag_ingestion/config.example.yaml`, then load settings:
+
+```python
+from rag_ingestion import IngestionConfig
+
+config = IngestionConfig.from_yaml("rag_ingestion/config.example.yaml")
+```
+
+Environment variables prefixed with `RAG_` override YAML values, for example
+`RAG_CHUNK_SIZE=600`, `RAG_INDEX_PATH=storage/index.npz`, or
+`RAG_OCR_SCANNED_PDFS=true`. API credentials are read from the environment
+variable named by `api_key_env` (default: `OPENAI_API_KEY`).
+The configured default embedder is `sentence-transformers/all-mpnet-base-v2`.
+Install the optional model dependency with `python -m pip install -e ".[semantic]"`.
+The model downloads on first use.
+
+## Use
+
+### Desktop file uploader
+
+Launch the native desktop interface from the project folder:
+
+```powershell
+python -m rag_ingestion.desktop
+```
+
+Or, after installing the package, use `rag-ingestion-desktop`. The app uses
+`rag_ingestion/config.example.yaml` when it is present in the current project
+folder; choose another YAML file with **Choose config…**. Select one or more
+supported files, then click **Start ingestion**. Files are processed one at a
+time on a background worker; the window stays responsive and displays each
+file's status and indexed chunk count. A failed file is reported while the app
+continues with the rest of the queue.
+
+The desktop app initializes the configured embedding model in its background
+worker. The first run may take longer while the model is downloaded.
+
+The interface supports large files by avoiding loading the entire selected-file
+queue at once. Each document's loader and chunker still hold that single
+document's extracted text in memory.
+
+### Python API
+
+```python
+from rag_ingestion import RAGEngine
+from rag_ingestion.config import IngestionConfig
+from rag_ingestion.engine import configure_logging
+
+config = IngestionConfig.from_yaml("rag_ingestion/config.example.yaml")
+configure_logging(config.log_level)
+engine = RAGEngine.from_config(config)
+
+count = engine.ingest_directory()
+print("Added {} chunks".format(count))
+print(engine.context("How do I reset my password?"))
+```
+
+`ingest_directory()` reads from the configured `data_dir`; pass a directory to
+override it. `RAGEngine.from_config()` loads the configured Sentence Transformer
+and opens the configured index path. Pass `embedder=...` to use your own
+implementation of the `Embedder` protocol. `openai_compatible_llm(config)`
+creates an OpenAI-compatible chat callable; `RAGEngine.answer(query, llm)`
+retries failed model requests using the configured bounded exponential backoff.
+
+## Embeddings and semantic search
+
+`rag_ingestion/embeddings.py` converts text to normalized dense vectors using
+`all-mpnet-base-v2` by default. `rag_ingestion/semantic_search.py` is separate
+and provides a semantic-search facade using that embedder:
+
+```python
+from rag_ingestion.semantic_search import SemanticSearch
+
+search = SemanticSearch(embedder=engine.embedder, config=config)
+search.add_text("This role allows remote work.", source="policy")
+hits = search.search("Can I work from home?", k=3)
+```
+
+The facade embeds documents and queries, then ranks matches by cosine
+similarity. The model is trained for sentence-level similarity tasks and maps
+sentences and short paragraphs to vectors; inputs beyond 384 word pieces are
+truncated by the model.
+
+An ingestion batch is fully loaded and validated before embeddings are added.
+Embedding calls are batched, each successful ingestion batch saves once, and
+the index is written to a temporary file before an atomic replace. Empty files,
+corrupt documents, invalid vectors, and final API failures raise explicit errors.
+
+## Test
+
+```powershell
+python -m unittest discover -s tests -v
+```
