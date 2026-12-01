@@ -24,6 +24,14 @@ Ingestion, retrieval, and answer generation are separate steps. You can use
 retrieval without an LLM, provide your own embedder, or configure an
 OpenAI-compatible LLM for grounded answers.
 
+## Architecture diagram
+
+![RAG system architecture](docs/images/rag-system-architecture.png)
+
+In the diagram, “LLM Embedder” refers to the sentence embedding model
+(`all-mpnet-base-v2`), not a generative LLM. The configured LLM is a separate,
+optional step used to generate answers from retrieved context.
+
 ## Project structure
 
 | Path | Purpose |
