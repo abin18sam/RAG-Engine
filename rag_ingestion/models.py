@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 class IngestionError(Exception):
@@ -53,6 +53,10 @@ class Chunk:
     id: str
     text: str
     metadata: Dict[str, Any] = field(default_factory=dict)
+    position: int = 0
+    previous_chunk_id: Optional[str] = None
+    next_chunk_id: Optional[str] = None
+    section_title: Optional[str] = None
 
 
 @dataclass

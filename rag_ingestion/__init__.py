@@ -1,6 +1,7 @@
 """Document ingestion and retrieval utilities for small RAG applications."""
 
 from .config import IngestionConfig
+from .chunk_manager import ChunkManager
 from .embeddings import SentenceTransformerEmbedder
 from .engine import RAGEngine
 from .interfaces import Embedder, VectorStore
@@ -11,6 +12,7 @@ from .store import NumpyStore
 
 __all__ = [
     "Chunk",
+    "ChunkManager",
     "Document",
     "Embedder",
     "Hit",

@@ -4,7 +4,7 @@ import csv
 import io
 import logging
 from pathlib import Path
-from typing import List
+from typing import Dict, List, Optional, Tuple
 
 from .cleaning import clean_text
 from .config import IngestionConfig
@@ -24,7 +24,7 @@ def _optional_import(module_name: str, package_name: str):
         ) from exc
 
 
-def _load_pdf(path: Path, config: IngestionConfig) -> str:
+def _load_pdf(path: Path, config: IngestionConfig) -> Tuple[str, List[Dict[str, int]]]:
     pypdf = _optional_import("pypdf", "pypdf")
     try:
         reader = pypdf.PdfReader(str(path), strict=True)
@@ -57,7 +57,20 @@ def _load_pdf(path: Path, config: IngestionConfig) -> str:
                     path, config.ocr_language, exc
                 )
             ) from exc
-    return "\n\n".join(page_texts)
+    cleaned_pages = [clean_text(page_text) for page_text in page_texts]
+    page_spans = []
+    offset = 0
+    for page_number, page_text in enumerate(cleaned_pages, 1):
+        if page_text:
+            page_spans.append(
+                {
+                    "page": page_number,
+                    "start": offset,
+                    "end": offset + len(page_text),
+                }
+            )
+        offset += len(page_text) + 2
+    return "\n\n".join(cleaned_pages), page_spans
 
 
 def _load_docx(path: Path) -> str:
@@ -93,7 +106,9 @@ def _load_csv(path: Path) -> str:
     return "\n".join(" | ".join(cell.strip() for cell in row) for row in rows)
 
 
-def load_document(path: str, config: IngestionConfig = None) -> Document:
+def load_document(
+    path: str, config: Optional[IngestionConfig] = None
+) -> Document:
     config = config or IngestionConfig()
     source_path = Path(path)
     if not source_path.exists():
@@ -105,13 +120,14 @@ def load_document(path: str, config: IngestionConfig = None) -> Document:
 
     suffix = source_path.suffix.lower()
     LOGGER.info("Loading %s", source_path)
+    metadata = {}
     if suffix in (".txt", ".md", ".markdown"):
         try:
             text = source_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise IngestionError("Could not read {!s}: {}".format(source_path, exc)) from exc
     elif suffix == ".pdf":
-        text = _load_pdf(source_path, config)
+        text, metadata["page_spans"] = _load_pdf(source_path, config)
     elif suffix == ".docx":
         text = _load_docx(source_path)
     elif suffix in (".html", ".htm"):
@@ -124,10 +140,10 @@ def load_document(path: str, config: IngestionConfig = None) -> Document:
     text = clean_text(text)
     if not text:
         raise EmptyDocumentError("No extractable text found in {!s}".format(source_path))
-    metadata = {
+    metadata.update({
         "source": str(source_path.resolve()),
         "file_name": source_path.name,
         "extension": suffix,
         "size_bytes": source_path.stat().st_size,
-    }
+    })
     return Document(text=text, source=metadata["source"], metadata=metadata)

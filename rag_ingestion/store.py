@@ -100,7 +100,15 @@ class NumpyStore:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             metadata = [
-                {"id": chunk.id, "text": chunk.text, "metadata": chunk.metadata}
+                {
+                    "id": chunk.id,
+                    "text": chunk.text,
+                    "metadata": chunk.metadata,
+                    "position": chunk.position,
+                    "previous_chunk_id": chunk.previous_chunk_id,
+                    "next_chunk_id": chunk.next_chunk_id,
+                    "section_title": chunk.section_title,
+                }
                 for chunk in self.chunks
             ]
             with tempfile.NamedTemporaryFile(

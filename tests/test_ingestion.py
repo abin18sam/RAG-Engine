@@ -6,13 +6,16 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from uuid import uuid4
 from unittest.mock import patch
 
 import numpy as np
 
-from rag_ingestion import Document, IngestionConfig, NumpyStore, RAGEngine
+from rag_ingestion import Chunk, Document, IngestionConfig, NumpyStore, RAGEngine
 from rag_ingestion.chunking import chunk_json_document, chunk_text
 from rag_ingestion.cleaning import clean_text, normalized_content
+from rag_ingestion.chunk_manager import ChunkManager
+from rag_ingestion.chunk_validator import ChunkValidator
 from rag_ingestion.embeddings import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from rag_ingestion.loaders import load_document
 from rag_ingestion.models import EmptyDocumentError, IndexPersistenceError, IngestionError
@@ -105,6 +108,93 @@ class IngestionTests(unittest.TestCase):
         self.assertTrue(all(len(batch) <= 2 for batch in embedder.calls))
         self.assertEqual(len(embedder.calls), (count + 1) // 2)
         self.assertEqual(store.save_calls, 1)
+        self.assertTrue(all(chunk.metadata["position"] == chunk.position for chunk in store.chunks))
+        self.assertTrue(all(chunk.id.count("-") == 4 for chunk in store.chunks))
+
+    def test_chunk_manager_adds_ids_metadata_order_and_section_context(self):
+        source_text = (
+            "# Account access\n\n"
+            "Reset the password using the recovery page. Contact support if needed."
+        )
+        document = Document(source_text, "guide.md", {"extension": ".md"})
+        manager = ChunkManager(max_size=36)
+        pieces = chunk_text(source_text, size=36, overlap=6)
+
+        chunks = manager.create_chunks(document, pieces)
+
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([chunk.position for chunk in chunks], list(range(len(chunks))))
+        self.assertEqual(chunks[0].previous_chunk_id, None)
+        self.assertEqual(chunks[-1].next_chunk_id, None)
+        self.assertTrue(all(chunk.section_title == "Account access" for chunk in chunks))
+        self.assertTrue(all(len(chunk.text) <= 36 for chunk in chunks))
+        self.assertTrue(all(chunk.metadata["source"] == "guide.md" for chunk in chunks))
+        self.assertTrue(all(chunk.metadata["character_end"] > chunk.metadata["character_start"] for chunk in chunks))
+        for index, chunk in enumerate(chunks):
+            self.assertRegex(chunk.id, r"^[0-9a-f-]{36}$")
+            if index:
+                self.assertEqual(chunk.previous_chunk_id, chunks[index - 1].id)
+            if index + 1 < len(chunks):
+                self.assertEqual(chunk.next_chunk_id, chunks[index + 1].id)
+        serialized = json.loads(manager.to_json(chunks))
+        self.assertEqual(serialized[0]["id"], chunks[0].id)
+        self.assertEqual(serialized[0]["section_title"], "Account access")
+
+    def test_chunk_manager_maps_pdf_pages_and_deduplicates_content(self):
+        first_page = "First page contains useful information."
+        second_page = "Second page contains different information."
+        source_text = first_page + "\n\n" + second_page
+        document = Document(
+            source_text,
+            "guide.pdf",
+            {
+                "page_spans": [
+                    {"page": 1, "start": 0, "end": len(first_page)},
+                    {
+                        "page": 2,
+                        "start": len(first_page) + 2,
+                        "end": len(source_text),
+                    },
+                ]
+            },
+        )
+        manager = ChunkManager(max_size=100)
+        seen_content = set()
+
+        chunks = manager.create_chunks(
+            document,
+            [first_page, second_page, first_page],
+            seen_content,
+        )
+
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual([chunk.metadata["page"] for chunk in chunks], [1, 2])
+        self.assertEqual([chunk.position for chunk in chunks], [0, 1])
+
+    def test_chunk_validator_rejects_empty_oversized_invalid_and_bad_metadata(self):
+        validator = ChunkValidator()
+        def chunk(text, metadata=None):
+            chunk_metadata = {
+                "source": "doc",
+                "chunk": 0,
+                "position": 0,
+                "character_start": 0,
+                "character_end": len(text),
+            }
+            if metadata is not None:
+                chunk_metadata.update(metadata)
+            return Chunk(str(uuid4()), text, chunk_metadata)
+
+        with self.assertRaisesRegex(ValueError, "empty or whitespace"):
+            validator.validate(chunk(" \n "), max_size=10)
+        with self.assertRaisesRegex(ValueError, "configured maximum"):
+            validator.validate(chunk("too long"), max_size=3)
+        with self.assertRaisesRegex(ValueError, "control characters"):
+            validator.validate(chunk("bad\x01text"), max_size=20)
+        with self.assertRaisesRegex(ValueError, "meaningful alphanumeric"):
+            validator.validate(chunk("!!!"), max_size=20)
+        with self.assertRaisesRegex(ValueError, "non-empty source"):
+            validator.validate(chunk("valid text", {"source": ""}), max_size=20)
 
     def test_search_returns_top_k_without_full_sort_path(self):
         store = NumpyStore()
@@ -168,10 +258,23 @@ class IngestionTests(unittest.TestCase):
             source = fitz.open()
             page = source.new_page()
             page.insert_text((72, 72), "OCR sample words")
+            second_page = source.new_page()
+            second_page.insert_text((72, 72), "Second PDF page attribution content")
+            pixmap = source.load_page(0).get_pixmap(dpi=200)
             text_pdf = Path(folder) / "text.pdf"
             source.save(str(text_pdf))
-            self.assertIn("OCR sample", load_document(str(text_pdf)).text)
-            pixmap = page.get_pixmap(dpi=200)
+            document = load_document(str(text_pdf))
+            self.assertIn("OCR sample", document.text)
+            self.assertEqual(
+                [span["page"] for span in document.metadata["page_spans"]],
+                [1, 2],
+            )
+            chunks = ChunkManager(max_size=30).create_chunks(
+                document,
+                chunk_text(document.text, size=30, overlap=5),
+            )
+            self.assertTrue(any(1 in chunk.metadata.get("pages", []) for chunk in chunks))
+            self.assertTrue(any(2 in chunk.metadata.get("pages", []) for chunk in chunks))
             image_pdf = fitz.open()
             image_page = image_pdf.new_page(width=pixmap.width, height=pixmap.height)
             image_page.insert_image(image_page.rect, pixmap=pixmap)
@@ -350,6 +453,28 @@ class IngestionTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original_bytes)
             self.assertEqual([chunk.id for chunk in NumpyStore(str(path)).chunks], ["old"])
             self.assertEqual([chunk.id for chunk in store.chunks], ["old"])
+
+    def test_store_persists_chunk_order_and_context_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "index.npz"
+            store = NumpyStore(str(path))
+            chunk = Chunk(
+                "chunk-id",
+                "indexed text",
+                {"source": "guide.md"},
+                position=2,
+                previous_chunk_id="previous-id",
+                next_chunk_id="next-id",
+                section_title="Getting started",
+            )
+            store.add_and_save([chunk], np.asarray([[1, 0]], dtype=np.float32))
+
+            restored = NumpyStore(str(path)).chunks[0]
+
+            self.assertEqual(restored.position, 2)
+            self.assertEqual(restored.previous_chunk_id, "previous-id")
+            self.assertEqual(restored.next_chunk_id, "next-id")
+            self.assertEqual(restored.section_title, "Getting started")
 
     def test_chunker_never_exceeds_size(self):
         chunks = chunk_text("abcdefghijklmno\n\nshort", size=8, overlap=2)

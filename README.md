@@ -14,6 +14,7 @@ TXT / Markdown / PDF / DOCX / HTML / CSV
     -> clean and deduplicate documents
     -> serialize document content as JSON in memory
     -> recursively split text into overlapping chunks
+    -> identify, validate, and enrich chunks with source/page/context metadata
     -> batch-embed chunks with Sentence Transformers
     -> persist vectors and chunk metadata in a NumPy index
     -> embed a query and retrieve the closest chunks
@@ -39,6 +40,12 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/loaders.py` | Extract text and metadata from supported file types |
 | `rag_ingestion/cleaning.py` | Normalize Unicode, controls, and whitespace |
 | `rag_ingestion/chunking.py` | Recursive, configurable text splitting |
+| `rag_ingestion/chunk_manager.py` | Validate, identify, enrich, and serialize split chunks |
+| `rag_ingestion/chunk_schema.py` | Pydantic schema for structured chunks |
+| `rag_ingestion/chunk_identifier.py` | Stable UUID generation for chunks |
+| `rag_ingestion/chunk_validator.py` | Size, content, metadata, and duplicate checks |
+| `rag_ingestion/metadata_manager.py` | Preserve source, position, offsets, and PDF page metadata |
+| `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
 | `rag_ingestion/store.py` | Persistent NumPy vector index and similarity search |
 | `rag_ingestion/engine.py` | Orchestrate ingestion, retrieval, and optional answers |
@@ -50,6 +57,11 @@ optional step used to generate answers from retrieved context.
 
 This repository contains the application code and tests, not your input
 documents, generated vector index, API credentials, or downloaded model files.
+The chunk manager emits JSON-ready records immediately before embedding; it
+does not add a separate chunk database or vector database.
+Call `ChunkManager.to_json(chunks)` to serialize validated chunk records,
+including their UUID, source/page metadata, sequence, and context links, as a
+JSON array.
 
 Document text is split with LangChain's `RecursiveCharacterTextSplitter`.
 It reads the `text` field from the document JSON representation and prefers

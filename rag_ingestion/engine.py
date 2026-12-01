@@ -9,12 +9,12 @@ import numpy as np
 
 from .chunking import chunk_json_document
 from .cleaning import clean_text, normalized_content
+from .chunk_manager import ChunkManager
 from .config import IngestionConfig
 from .embeddings import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from .interfaces import Embedder, VectorStore
 from .loaders import load_document
 from .models import (
-    Chunk,
     Document,
     EmbeddingError,
     EmptyDocumentError,
@@ -72,6 +72,7 @@ class RAGEngine:
         self.store = store
         self.system_prompt = system_prompt
         self.reranker = reranker
+        self.chunk_manager = ChunkManager(self.config.chunk_size)
         self.logger = logging.getLogger("rag_ingestion.engine")
 
     def ingest_text(
@@ -115,24 +116,17 @@ class RAGEngine:
                 self.logger.info("Skipping duplicate document from %s", document.source)
                 continue
             seen_documents.add(document_hash)
+            document.text = text
 
-            for index, piece in enumerate(
-                chunk_json_document(
-                    document.to_json(),
-                    self.config.chunk_size,
-                    self.config.chunk_overlap,
-                    self.config.chunk_separators,
-                )
-            ):
-                content_hash = hashlib.sha256(normalized_content(piece).encode("utf-8")).hexdigest()
-                if content_hash in seen_chunks:
-                    continue
-                seen_chunks.add(content_hash)
-                chunk_metadata = dict(document.metadata)
-                chunk_metadata.update({"source": document.source, "chunk": index})
-                prepared.append(
-                    Chunk(id=content_hash, text=piece, metadata=chunk_metadata)
-                )
+            pieces = chunk_json_document(
+                document.to_json(),
+                self.config.chunk_size,
+                self.config.chunk_overlap,
+                self.config.chunk_separators,
+            )
+            prepared.extend(
+                self.chunk_manager.create_chunks(document, pieces, seen_chunks)
+            )
 
         if not prepared:
             self.logger.info("No new chunks to ingest")
