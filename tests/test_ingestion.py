@@ -11,7 +11,14 @@ from unittest.mock import patch
 
 import numpy as np
 
-from rag_ingestion import Chunk, Document, IngestionConfig, NumpyStore, RAGEngine
+from rag_ingestion import (
+    Chunk,
+    Document,
+    IngestionConfig,
+    InputManager,
+    NumpyStore,
+    RAGEngine,
+)
 from rag_ingestion.chunking import chunk_json_document, chunk_text
 from rag_ingestion.cleaning import clean_text, normalized_content
 from rag_ingestion.chunk_manager import ChunkManager
@@ -56,6 +63,73 @@ class CountingStore(NumpyStore):
 
 
 class IngestionTests(unittest.TestCase):
+    def test_input_manager_accepts_document_chunks_and_preserves_metadata(self):
+        chunks = [
+            Chunk(
+                "11111111-1111-4111-8111-111111111111",
+                "  First chunk\ntext  ",
+                {"source": "guide.pdf", "page": 1},
+                position=0,
+                next_chunk_id="22222222-2222-4222-8222-222222222222",
+                section_title="Introduction",
+            ),
+            Chunk(
+                "22222222-2222-4222-8222-222222222222",
+                "Second chunk",
+                {"source": "guide.pdf", "page": 2},
+                position=1,
+                previous_chunk_id="11111111-1111-4111-8111-111111111111",
+            ),
+        ]
+
+        batch = InputManager().prepare_documents(chunks)
+
+        self.assertEqual(batch.input_type, "document")
+        self.assertEqual([item.text for item in batch.items], ["First chunk\ntext", "Second chunk"])
+        self.assertEqual(batch.items[0].metadata["source"], "guide.pdf")
+        self.assertEqual(batch.items[0].metadata["chunk_id"], chunks[0].id)
+        self.assertEqual(batch.items[0].metadata["position"], 0)
+        self.assertEqual(batch.items[0].metadata["section_title"], "Introduction")
+        self.assertEqual(batch.items[1].metadata["page"], 2)
+
+    def test_input_manager_accepts_mapping_and_json_document_chunks(self):
+        manager = InputManager()
+        mapping = {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "text": "Mapping chunk",
+            "metadata": {"source": "mapping.txt"},
+        }
+        json_chunk = json.dumps({
+            "id": "22222222-2222-4222-8222-222222222222",
+            "text": "JSON chunk",
+            "metadata": {"source": "json.txt"},
+        })
+
+        batch = manager.prepare_documents([mapping, json_chunk])
+
+        self.assertEqual([item.text for item in batch.items], ["Mapping chunk", "JSON chunk"])
+
+    def test_input_manager_normalizes_query_and_rejects_invalid_document_inputs(self):
+        manager = InputManager()
+
+        query = manager.prepare_query("  How do I\t reset my password?  ")
+
+        self.assertEqual(query.input_type, "query")
+        self.assertEqual(query.items[0].text, "How do I reset my password?")
+        self.assertEqual(query.items[0].metadata["input_type"], "query")
+        with self.assertRaisesRegex(ValueError, "cannot be empty"):
+            manager.prepare_query("\n\t")
+        with self.assertRaisesRegex(TypeError, "must be a string"):
+            manager.prepare_query(123)
+        with self.assertRaisesRegex(TypeError, "sequence"):
+            manager.prepare_documents(Chunk("id", "text", {"source": "doc"}))
+        with self.assertRaisesRegex(ValueError, "invalid document chunk"):
+            manager.prepare_documents([{"text": "Missing id"}])
+        with self.assertRaisesRegex(ValueError, "duplicate document chunk content"):
+            manager.prepare_documents([
+                {"id": "1", "text": "Same text", "metadata": {"source": "a"}},
+                {"id": "2", "text": "same text", "metadata": {"source": "b"}},
+            ])
     def test_document_exposes_json_output_with_text_and_metadata(self):
         document = Document(
             text="Extracted document text",

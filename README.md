@@ -40,6 +40,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/loaders.py` | Extract text and metadata from supported file types |
 | `rag_ingestion/cleaning.py` | Normalize Unicode, controls, and whitespace |
 | `rag_ingestion/chunking.py` | Recursive, configurable text splitting |
+| `rag_ingestion/input_manager.py` | Core input normalization for document chunks and user queries |
 | `rag_ingestion/chunk_manager.py` | Validate, identify, enrich, and serialize split chunks |
 | `rag_ingestion/chunk_schema.py` | Pydantic schema for structured chunks |
 | `rag_ingestion/chunk_identifier.py` | Stable UUID generation for chunks |
