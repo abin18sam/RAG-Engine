@@ -11,6 +11,7 @@ from .loaders import load_document
 from .models import Chunk, Document, Hit
 from .semantic_search import SemanticSearch
 from .store import NumpyStore
+from .tokenizer_engine import TokenizedBatch, TokenizerEngine
 
 __all__ = [
     "Chunk",
@@ -27,6 +28,8 @@ __all__ = [
     "RAGEngine",
     "SemanticSearch",
     "SentenceTransformerEmbedder",
+    "TokenizedBatch",
+    "TokenizerEngine",
     "VectorStore",
     "load_document",
 ]

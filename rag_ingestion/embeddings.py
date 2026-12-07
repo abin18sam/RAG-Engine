@@ -8,19 +8,23 @@ from typing import Optional, Sequence
 import numpy as np
 
 from .models import EmbeddingError, MissingDependencyError
+from .tokenizer_engine import DEFAULT_MAX_TOKEN_LENGTH, TokenizerEngine
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
 
 
 class SentenceTransformerEmbedder:
-    """Encode text as normalized dense vectors with all-mpnet-base-v2 by default."""
+    """Encode tokenizer-checked text as normalized dense vectors."""
 
     def __init__(
         self,
         model_name: str = DEFAULT_EMBEDDING_MODEL,
         device: Optional[str] = None,
         batch_size: int = 32,
+        max_seq_length: Optional[int] = None,
+        overflow_strategy: str = "split",
+        tokenizer_engine: Optional[TokenizerEngine] = None,
     ):
         if not model_name.strip():
             raise ValueError("model_name cannot be empty")
@@ -42,6 +46,16 @@ class SentenceTransformerEmbedder:
             ) from exc
         self.model_name = model_name
         self.batch_size = batch_size
+        self.max_seq_length = (
+            max_seq_length
+            if max_seq_length is not None
+            else getattr(self.model, "max_seq_length", DEFAULT_MAX_TOKEN_LENGTH)
+        )
+        self.tokenizer_engine = tokenizer_engine or TokenizerEngine(
+            model_name=model_name,
+            max_length=self.max_seq_length,
+            overflow_strategy=overflow_strategy,
+        )
         self.preprocessor = TextPreprocessor()
         LOGGER.info("Loaded sentence-transformer model %s", model_name)
 
@@ -66,6 +80,23 @@ class SentenceTransformerEmbedder:
                 )
             model_texts.extend(result.texts)
             origins.extend([origin] * len(result.texts))
+
+        tokenized = self.tokenizer_engine.tokenize(model_texts)
+        for text_index, count, was_truncated in zip(
+            range(len(tokenized.original_token_counts)),
+            tokenized.original_token_counts,
+            tokenized.truncated_inputs,
+        ):
+            if was_truncated:
+                origin = origins[text_index]
+                LOGGER.warning(
+                    "Embedding input %d was explicitly truncated from %d tokens to the configured limit of %d",
+                    origin,
+                    count,
+                    self.max_seq_length,
+                )
+        origins = [origins[index] for index in tokenized.origin_indices]
+        model_texts = tokenized.texts
 
         try:
             vectors = self.model.encode(

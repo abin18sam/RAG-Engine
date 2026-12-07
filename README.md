@@ -50,6 +50,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/metadata_manager.py` | Preserve source, position, offsets, and PDF page metadata |
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
+| `rag_ingestion/tokenizer_engine.py` | Model-compatible token IDs, attention masks, batching, padding, and token-limit handling |
 | `rag_ingestion/store.py` | Persistent NumPy vector index and similarity search |
 | `rag_ingestion/engine.py` | Orchestrate ingestion, retrieval, and optional answers |
 | `rag_ingestion/semantic_search.py` | Search facade accepting a caller-provided embedder |
@@ -181,7 +182,7 @@ hits = search.search("Can I work from home?", k=3)
 The facade embeds documents and queries, then ranks matches by cosine
 similarity. The model is trained for sentence-level similarity tasks and maps
 sentences and short paragraphs to vectors; inputs beyond 384 word pieces are
-truncated by the model.
+split into model-sized segments before encoding by default.
 
 The embedder also runs a lightweight text preprocessor for inputs that bypass
 the document loaders. It validates UTF-8, normalizes Unicode and prose
@@ -189,6 +190,15 @@ whitespace, removes null/control characters and HTML markup where detected,
 and preserves technical symbols, inline code, fenced code, and punctuation.
 Long inputs are split for encoding and their vectors are mapped back to one
 vector per original input; the stored chunk text is not rewritten.
+
+`TokenizerEngine` uses the matching fast Hugging Face tokenizer and returns
+token IDs, attention masks, optional token-type IDs, token counts, and original
+input indices in a `TokenizedBatch`. Counts include special tokens. The model's
+maximum sequence length is used (384 for the configured MPNet model). Oversized
+inputs are split at tokenizer offsets by default; callers can instead choose
+`truncate` or `reject`. Batch padding can be enabled, disabled, or set to the
+maximum sequence length. The embedder encodes the safe text segments and maps
+their vectors back to the original input, so no truncation occurs silently.
 
 An ingestion batch is fully loaded and validated before embeddings are added.
 Embedding calls are batched, each successful ingestion batch saves once, and

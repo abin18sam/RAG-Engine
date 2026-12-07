@@ -30,8 +30,14 @@ from rag_ingestion.embeddings import (
     SentenceTransformerEmbedder,
     TextPreprocessor,
 )
+from rag_ingestion.tokenizer_engine import TokenizerEngine
 from rag_ingestion.loaders import load_document
-from rag_ingestion.models import EmptyDocumentError, IndexPersistenceError, IngestionError
+from rag_ingestion.models import (
+    EmbeddingError,
+    EmptyDocumentError,
+    IndexPersistenceError,
+    IngestionError,
+)
 from rag_ingestion.desktop import process_ingestion_queue
 from rag_ingestion.semantic_search import SemanticSearch
 
@@ -68,7 +74,130 @@ class CountingStore(NumpyStore):
         super().save()
 
 
+class FakeTokenizer:
+    pad_token_id = 0
+    padding_side = "right"
+
+    def num_special_tokens_to_add(self, pair=False):
+        return 2
+
+    def __call__(
+        self,
+        texts,
+        add_special_tokens=True,
+        padding=False,
+        truncation=False,
+        return_attention_mask=False,
+        return_token_type_ids=False,
+        return_offsets_mapping=False,
+    ):
+        is_single = isinstance(texts, str)
+        values = [texts] if is_single else list(texts)
+        rows = []
+        masks = []
+        token_types = []
+        offsets = []
+        for text in values:
+            matches = list(re.finditer(r"\S+", text))
+            ids = [index + 10 for index in range(len(matches))]
+            spans = [(match.start(), match.end()) for match in matches]
+            if add_special_tokens:
+                ids = [101] + ids + [102]
+                spans = [(0, 0)] + spans + [(0, 0)]
+            rows.append(ids)
+            masks.append([1] * len(ids))
+            token_types.append([0] * len(ids))
+            offsets.append(spans)
+
+        result = {"input_ids": rows[0] if is_single else rows}
+        if return_attention_mask:
+            result["attention_mask"] = masks[0] if is_single else masks
+        if return_token_type_ids:
+            result["token_type_ids"] = token_types[0] if is_single else token_types
+        if return_offsets_mapping:
+            result["offset_mapping"] = offsets[0] if is_single else offsets
+        return result
+
+
 class IngestionTests(unittest.TestCase):
+    def test_tokenizer_counts_tokens_and_batches_padded_ids_and_masks(self):
+        tokenizer = TokenizerEngine(
+            "test-model",
+            max_length=5,
+            tokenizer=FakeTokenizer(),
+        )
+
+        batch = tokenizer.tokenize(["alpha beta gamma delta", "one"])
+
+        self.assertEqual(batch.original_token_counts, [6, 3])
+        self.assertEqual(batch.texts, ["alpha beta gamma ", "delta", "one"])
+        self.assertEqual(batch.origin_indices, [0, 0, 1])
+        self.assertEqual(batch.token_counts, [5, 3, 3])
+        self.assertEqual(batch.input_ids[0], [101, 10, 11, 12, 102])
+        self.assertEqual(batch.attention_mask[1], [1, 1, 1, 0, 0])
+        self.assertEqual(batch.attention_mask[2], [1, 1, 1, 0, 0])
+        self.assertEqual(batch.token_type_ids[2], [0, 0, 0, 0, 0])
+
+    def test_tokenizer_handles_oversized_inputs_explicitly(self):
+        texts = ["alpha beta gamma delta"]
+        split_engine = TokenizerEngine(
+            "test-model",
+            max_length=5,
+            tokenizer=FakeTokenizer(),
+        )
+        split_batch = split_engine.tokenize(texts)
+        self.assertEqual(split_batch.truncated_inputs, [False])
+        self.assertEqual(len(split_batch.texts), 2)
+
+        truncate_engine = TokenizerEngine(
+            "test-model",
+            max_length=5,
+            overflow_strategy="truncate",
+            padding="max_length",
+            tokenizer=FakeTokenizer(),
+        )
+        truncated = truncate_engine.tokenize(texts)
+        self.assertEqual(truncated.texts, ["alpha beta gamma"])
+        self.assertEqual(truncated.truncated_inputs, [True])
+        self.assertEqual(len(truncated.input_ids[0]), 5)
+
+        reject_engine = TokenizerEngine(
+            "test-model",
+            max_length=5,
+            overflow_strategy="reject",
+            tokenizer=FakeTokenizer(),
+        )
+        with self.assertRaisesRegex(EmbeddingError, "model limit"):
+            reject_engine.tokenize(texts)
+
+    def test_tokenizer_supports_left_and_disabled_padding(self):
+        left_tokenizer = FakeTokenizer()
+        left_tokenizer.padding_side = "left"
+        left_padded = TokenizerEngine(
+            "test-model",
+            tokenizer=left_tokenizer,
+        ).tokenize(["one two", "one"])
+        self.assertEqual(left_padded.input_ids[1], [0, 101, 10, 102])
+        self.assertEqual(left_padded.attention_mask[1], [0, 1, 1, 1])
+
+        unpadded = TokenizerEngine(
+            "test-model",
+            padding=False,
+            tokenizer=FakeTokenizer(),
+        ).tokenize(["one two", "one"])
+        self.assertEqual([len(row) for row in unpadded.input_ids], [4, 3])
+        self.assertEqual([len(row) for row in unpadded.attention_mask], [4, 3])
+
+    def test_tokenizer_validates_text_and_empty_batches(self):
+        tokenizer = TokenizerEngine("test-model", tokenizer=FakeTokenizer())
+        self.assertEqual(tokenizer.tokenize([]).input_ids, [])
+        with self.assertRaisesRegex(ValueError, "cannot be empty"):
+            tokenizer.tokenize([" \n "])
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            tokenizer.tokenize(["\ud800"])
+        with self.assertRaisesRegex(TypeError, "sequence of strings"):
+            tokenizer.tokenize("one string")
+
     def test_text_preprocessor_normalizes_prose_and_preserves_technical_text(self):
         preprocessor = TextPreprocessor()
         prose = preprocessor.process(
@@ -138,8 +267,12 @@ class IngestionTests(unittest.TestCase):
         model = FakeModel()
         sentence_transformers = types.ModuleType("sentence_transformers")
         sentence_transformers.SentenceTransformer = lambda model_name, device=None: model
+        tokenizer_engine = TokenizerEngine(
+            DEFAULT_EMBEDDING_MODEL,
+            tokenizer=FakeTokenizer(),
+        )
         with patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}):
-            embedder = SentenceTransformerEmbedder()
+            embedder = SentenceTransformerEmbedder(tokenizer_engine=tokenizer_engine)
         embedder.preprocessor = TextPreprocessor(
             PreprocessConfig(max_chars=20, dedupe=False)
         )
@@ -601,8 +734,12 @@ class IngestionTests(unittest.TestCase):
         model = FakeModel(DEFAULT_EMBEDDING_MODEL)
         sentence_transformers = types.ModuleType("sentence_transformers")
         sentence_transformers.SentenceTransformer = lambda model_name, device=None: model
+        tokenizer_engine = TokenizerEngine(
+            DEFAULT_EMBEDDING_MODEL,
+            tokenizer=FakeTokenizer(),
+        )
         with patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}):
-            embedder = SentenceTransformerEmbedder()
+            embedder = SentenceTransformerEmbedder(tokenizer_engine=tokenizer_engine)
             vectors = embedder.embed(["remote work"])
 
         self.assertEqual(vectors.shape, (1, 2))
