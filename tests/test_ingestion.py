@@ -24,7 +24,12 @@ from rag_ingestion.chunking import chunk_json_document, chunk_text
 from rag_ingestion.cleaning import clean_text, normalized_content
 from rag_ingestion.chunk_manager import ChunkManager
 from rag_ingestion.chunk_validator import ChunkValidator
-from rag_ingestion.embeddings import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
+from rag_ingestion.embeddings import (
+    DEFAULT_EMBEDDING_MODEL,
+    PreprocessConfig,
+    SentenceTransformerEmbedder,
+    TextPreprocessor,
+)
 from rag_ingestion.loaders import load_document
 from rag_ingestion.models import EmptyDocumentError, IndexPersistenceError, IngestionError
 from rag_ingestion.desktop import process_ingestion_queue
@@ -64,6 +69,88 @@ class CountingStore(NumpyStore):
 
 
 class IngestionTests(unittest.TestCase):
+    def test_text_preprocessor_normalizes_prose_and_preserves_technical_text(self):
+        preprocessor = TextPreprocessor()
+        prose = preprocessor.process(
+            "Artificial Intelligence\n\n     is a branch of Computer Science.",
+            dedupe=False,
+        )
+        technical = "x < y && y >= 2; f(x) != 0; value *= 3; C++"
+        unicode_technical = "Cafe\u0301, x\u00b2 \u2264 y\u00b2; \u2211"
+        inline_code = "Keep inline `x  =  2` and `<p>` literally."
+        result = preprocessor.process(technical, dedupe=False)
+        unicode_result = preprocessor.process(unicode_technical, dedupe=False)
+        html = preprocessor.process(
+            "<p>Artificial Intelligence &amp; Computer Science</p>"
+            "<script>discard_this()</script>",
+            dedupe=False,
+        )
+        code = preprocessor.process(inline_code, dedupe=False)
+
+        self.assertEqual(
+            prose.texts,
+            ["Artificial Intelligence is a branch of Computer Science."],
+        )
+        self.assertEqual(result.texts, [technical])
+        self.assertEqual(unicode_result.texts, ["Caf\u00e9, x\u00b2 \u2264 y\u00b2; \u2211"])
+        self.assertEqual(html.texts, ["Artificial Intelligence & Computer Science"])
+        self.assertEqual(code.texts, [inline_code])
+
+    def test_text_preprocessor_preserves_code_fences_and_removes_nulls(self):
+        source = "Before\n\n```python\nif x < 3:\n    print(x * 2)\n```\n\nAfter\x00"
+
+        result = TextPreprocessor().process(source, dedupe=False)
+
+        self.assertEqual(
+            result.texts,
+            ["Before ```python\nif x < 3:\n    print(x * 2)\n``` After"],
+        )
+
+    def test_text_preprocessor_checks_encoding_and_empty_input(self):
+        preprocessor = TextPreprocessor()
+
+        self.assertEqual(
+            preprocessor.process(b"valid UTF-8 \xe2\x9c\x93", dedupe=False).texts,
+            ["valid UTF-8 \u2713"],
+        )
+        self.assertEqual(
+            preprocessor.process(b"invalid \xff", dedupe=False).status,
+            "invalid_encoding",
+        )
+        self.assertEqual(
+            preprocessor.process("\ud800", dedupe=False).status,
+            "invalid_encoding",
+        )
+        self.assertEqual(preprocessor.process(" \x00 ", dedupe=False).status, "empty")
+
+    def test_embedder_maps_split_text_back_to_one_original_input_vector(self):
+        class FakeModel:
+            def __init__(self):
+                self.encoded_texts = []
+
+            def encode(self, texts, **kwargs):
+                self.encoded_texts = list(texts)
+                return np.asarray(
+                    [[1.0, 0.0], [0.0, 1.0]][:len(texts)],
+                    dtype=np.float32,
+                )
+
+        model = FakeModel()
+        sentence_transformers = types.ModuleType("sentence_transformers")
+        sentence_transformers.SentenceTransformer = lambda model_name, device=None: model
+        with patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}):
+            embedder = SentenceTransformerEmbedder()
+        embedder.preprocessor = TextPreprocessor(
+            PreprocessConfig(max_chars=20, dedupe=False)
+        )
+        original_chunk = "First sentence. Second sentence."
+
+        vectors = embedder.embed([original_chunk])
+
+        self.assertEqual(model.encoded_texts, ["First sentence.", "Second sentence."])
+        self.assertEqual(vectors.shape, (1, 2))
+        self.assertEqual(original_chunk, "First sentence. Second sentence.")
+
     def test_input_manager_accepts_document_chunks_and_preserves_metadata(self):
         chunks = [
             Chunk(

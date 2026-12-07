@@ -103,7 +103,7 @@ class SentenceTransformerEmbedder:
 text_preprocessor.py - cleans text BEFORE it goes to the embedding model.
 
 Pipeline per text:
-  type check -> cap huge input -> Unicode NFKC -> drop invalid chars ->
+  type/encoding check -> cap huge input -> Unicode NFC -> drop invalid chars ->
   normalize newlines/whitespace -> empty/short check -> long-text handling ->
   duplicate detection (exact, optional near-duplicate)
 
@@ -114,6 +114,7 @@ Design rules:
 """
 
 import hashlib
+from html.parser import HTMLParser
 import re
 import threading
 import unicodedata
@@ -137,12 +138,86 @@ _INVALID_RE = re.compile(
 )
 _NEWLINE_TABLE = {ord(c): "\n" for c in "\r\x0b\x0c\x85\u2028\u2029"}
 _QUOTE_TABLE = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'})
-_HSPACE_RE = re.compile(r"[^\S\n]+")          # any whitespace except newline
-_NL_SPACE_RE = re.compile(r" ?\n ?")
-_MANY_NL_RE = re.compile(r"\n{3,}")
+_FENCED_CODE_RE = re.compile(r"(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))")
+_INLINE_CODE_RE = re.compile(r"(`+)[\s\S]*?\1")
+_HTML_TAG_RE = re.compile(
+    r"</?(?:html|head|body|title|p|div|span|br|h[1-6]|a|ul|ol|li|table|thead|tbody|tr|th|td|"
+    r"script|style|noscript|"
+    r"strong|em|b|i|code|pre|section|article|main|blockquote|figure|figcaption|meta|img)\b[^>]*>",
+    flags=re.IGNORECASE,
+)
+_IGNORED_HTML_TAGS = {"script", "style", "noscript"}
 _SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n")
 _WORD_RE = re.compile(r"\w+")
 _SHIFTS = np.arange(64, dtype=np.uint64)
+
+
+class _HTMLTextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.ignored_tag = None
+
+    def handle_starttag(self, tag, _attrs):
+        if tag.lower() in _IGNORED_HTML_TAGS:
+            self.ignored_tag = tag.lower()
+
+    def handle_endtag(self, tag):
+        if tag.lower() == self.ignored_tag:
+            self.ignored_tag = None
+
+    def handle_data(self, data):
+        if self.ignored_tag is None:
+            self.parts.append(data)
+
+
+def _strip_html_when_present(text: str) -> str:
+    def strip_fragment(fragment: str) -> str:
+        if not _HTML_TAG_RE.search(fragment):
+            return fragment
+        parser = _HTMLTextExtractor()
+        parser.feed(fragment)
+        parser.close()
+        return " ".join(parser.parts)
+
+    return _transform_outside_inline_code(text, strip_fragment)
+
+
+def _transform_outside_inline_code(text: str, transform) -> str:
+    parts = []
+    start = 0
+    for match in _INLINE_CODE_RE.finditer(text):
+        before = transform(text[start:match.start()])
+        if (
+            match.start() > start
+            and text[match.start() - 1].isspace()
+            and before
+            and not before[-1].isspace()
+        ):
+            before += " "
+        parts.append(before)
+        parts.append(match.group())
+        if match.end() < len(text) and text[match.end()].isspace():
+            parts.append(" ")
+        start = match.end()
+    parts.append(transform(text[start:]))
+    return "".join(parts)
+
+
+def _normalize_whitespace(text: str) -> str:
+    parts = _FENCED_CODE_RE.split(text)
+    normalized = []
+    for index, part in enumerate(parts):
+        if index % 2:
+            normalized.append(part.strip("\r\n"))
+        else:
+            normalized.append(
+                _transform_outside_inline_code(
+                    part,
+                    lambda fragment: " ".join(fragment.split()),
+                )
+            )
+    return " ".join(piece for piece in normalized if piece).strip()
 
 
 @dataclass
@@ -151,7 +226,7 @@ class PreprocessConfig:
     max_chars: int = 1500              # per-segment limit (~350-400 tokens; fits 384/512-token models)
     min_chars: int = 2                 # shorter cleaned texts are dropped
     long_text_mode: str = "split"      # "split" | "truncate" | "reject"
-    normalize_quotes: bool = True      # curly quotes -> straight quotes (dashes etc. are kept)
+    normalize_quotes: bool = False     # preserve original quote characters
     lowercase: bool = False            # keep False for modern embedders
     dedupe: bool = True                # exact duplicate detection (case/whitespace-insensitive)
     near_dup: bool = False             # SimHash near-duplicate detection (slower)
@@ -170,7 +245,7 @@ class PreprocessConfig:
 @dataclass
 class PreprocessResult:
     texts: list            # cleaned segments ready for the embedder (empty if dropped)
-    status: str            # ok | empty | invalid_type | too_short | too_long | duplicate | near_duplicate
+    status: str            # ok | empty | invalid_type | invalid_encoding | too_short | too_long | duplicate
     truncated: bool = False
     split: bool = False
 
@@ -189,7 +264,10 @@ class TextPreprocessor:
         if text is None:
             return "", False, "empty"
         if isinstance(text, (bytes, bytearray)):
-            text = bytes(text).decode("utf-8", errors="replace")
+            try:
+                text = bytes(text).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                return None, False, "invalid_encoding"
         elif not isinstance(text, str):
             return None, False, "invalid_type"
         if not text:
@@ -199,16 +277,22 @@ class TextPreprocessor:
         if capped:
             text = text[: self.cfg.max_input_chars]
 
-        if not text.isascii():                       # NFKC is the identity on ASCII: skip the cost
-            text = unicodedata.normalize("NFKC", text)
+        try:
+            text.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return None, capped, "invalid_encoding"
+
+        if not text.isascii():                       # NFC is the identity on ASCII: skip the cost
+            text = unicodedata.normalize("NFC", text)
             text = text.replace("\ufffd", "")        # decoding-error markers
             if self.cfg.normalize_quotes:
                 text = text.translate(_QUOTE_TABLE)
         text = text.replace("\r\n", "\n").translate(_NEWLINE_TABLE)
         text = _INVALID_RE.sub("", text)
-        text = _HSPACE_RE.sub(" ", text)
-        text = _NL_SPACE_RE.sub("\n", text)
-        text = _MANY_NL_RE.sub("\n\n", text).strip()
+        code_parts = _FENCED_CODE_RE.split(text)
+        for index in range(0, len(code_parts), 2):
+            code_parts[index] = _strip_html_when_present(code_parts[index])
+        text = _normalize_whitespace("".join(code_parts))
         if self.cfg.lowercase:
             text = text.lower()
         return text, capped, ""

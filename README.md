@@ -183,6 +183,13 @@ similarity. The model is trained for sentence-level similarity tasks and maps
 sentences and short paragraphs to vectors; inputs beyond 384 word pieces are
 truncated by the model.
 
+The embedder also runs a lightweight text preprocessor for inputs that bypass
+the document loaders. It validates UTF-8, normalizes Unicode and prose
+whitespace, removes null/control characters and HTML markup where detected,
+and preserves technical symbols, inline code, fenced code, and punctuation.
+Long inputs are split for encoding and their vectors are mapped back to one
+vector per original input; the stored chunk text is not rewritten.
+
 An ingestion batch is fully loaded and validated before embeddings are added.
 Embedding calls are batched, each successful ingestion batch saves once, and
 the index is written to a temporary file before an atomic replace. Empty files,
