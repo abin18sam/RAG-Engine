@@ -2,6 +2,7 @@
 
 from typing import Any, Dict, List, Tuple
 
+from .chunk_identifier import create_document_id
 from .models import Document
 
 
@@ -24,6 +25,7 @@ def build_chunk_metadata(
     metadata.update(
         {
             "source": document.source,
+            "document_id": create_document_id(document.source),
             "chunk": position,
             "position": position,
             "character_start": start,

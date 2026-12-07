@@ -42,6 +42,8 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/chunking.py` | Recursive, configurable text splitting |
 | `rag_ingestion/input_manager.py` | Core input normalization for document chunks and user queries |
 | `rag_ingestion/chunk_manager.py` | Validate, identify, enrich, and serialize split chunks |
+| `rag_ingestion/input_manager.py` | Normalize document chunks and user queries for embedding |
+| `rag_ingestion/input_validator.py` | Validate text encoding, IDs, metadata, chunk requests, and query limits (8,192 characters by default) |
 | `rag_ingestion/chunk_schema.py` | Pydantic schema for structured chunks |
 | `rag_ingestion/chunk_identifier.py` | Stable UUID generation for chunks |
 | `rag_ingestion/chunk_validator.py` | Size, content, metadata, and duplicate checks |

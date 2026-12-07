@@ -2,6 +2,7 @@
 
 from .config import IngestionConfig
 from .input_manager import EmbeddingBatch, EmbeddingText, InputManager
+from .input_validator import InputValidator
 from .chunk_manager import ChunkManager
 from .embeddings import SentenceTransformerEmbedder
 from .engine import RAGEngine
@@ -21,6 +22,7 @@ __all__ = [
     "EmbeddingBatch",
     "EmbeddingText",
     "InputManager",
+    "InputValidator",
     "NumpyStore",
     "RAGEngine",
     "SemanticSearch",

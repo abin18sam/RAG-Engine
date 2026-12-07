@@ -16,6 +16,7 @@ from rag_ingestion import (
     Document,
     IngestionConfig,
     InputManager,
+    InputValidator,
     NumpyStore,
     RAGEngine,
 )
@@ -68,7 +69,11 @@ class IngestionTests(unittest.TestCase):
             Chunk(
                 "11111111-1111-4111-8111-111111111111",
                 "  First chunk\ntext  ",
-                {"source": "guide.pdf", "page": 1},
+                {
+                    "source": "guide.pdf",
+                    "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "page": 1,
+                },
                 position=0,
                 next_chunk_id="22222222-2222-4222-8222-222222222222",
                 section_title="Introduction",
@@ -76,7 +81,11 @@ class IngestionTests(unittest.TestCase):
             Chunk(
                 "22222222-2222-4222-8222-222222222222",
                 "Second chunk",
-                {"source": "guide.pdf", "page": 2},
+                {
+                    "source": "guide.pdf",
+                    "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "page": 2,
+                },
                 position=1,
                 previous_chunk_id="11111111-1111-4111-8111-111111111111",
             ),
@@ -96,13 +105,21 @@ class IngestionTests(unittest.TestCase):
         manager = InputManager()
         mapping = {
             "id": "11111111-1111-4111-8111-111111111111",
+            "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "text": "Mapping chunk",
-            "metadata": {"source": "mapping.txt"},
+            "metadata": {
+                "source": "mapping.txt",
+                "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            },
         }
         json_chunk = json.dumps({
             "id": "22222222-2222-4222-8222-222222222222",
+            "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
             "text": "JSON chunk",
-            "metadata": {"source": "json.txt"},
+            "metadata": {
+                "source": "json.txt",
+                "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            },
         })
 
         batch = manager.prepare_documents([mapping, json_chunk])
@@ -119,17 +136,58 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(query.items[0].metadata["input_type"], "query")
         with self.assertRaisesRegex(ValueError, "cannot be empty"):
             manager.prepare_query("\n\t")
+        with self.assertRaisesRegex(ValueError, "maximum length"):
+            InputManager(InputValidator(max_query_chars=8)).prepare_query("long query")
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            manager.prepare_query("\ud800")
         with self.assertRaisesRegex(TypeError, "must be a string"):
             manager.prepare_query(123)
         with self.assertRaisesRegex(TypeError, "sequence"):
             manager.prepare_documents(Chunk("id", "text", {"source": "doc"}))
-        with self.assertRaisesRegex(ValueError, "invalid document chunk"):
+        with self.assertRaisesRegex(ValueError, "mapping metadata"):
             manager.prepare_documents([{"text": "Missing id"}])
-        with self.assertRaisesRegex(ValueError, "duplicate document chunk content"):
+        with self.assertRaisesRegex(ValueError, "duplicate chunk ID"):
             manager.prepare_documents([
-                {"id": "1", "text": "Same text", "metadata": {"source": "a"}},
-                {"id": "2", "text": "same text", "metadata": {"source": "b"}},
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "text": "First text",
+                    "metadata": {
+                        "source": "a",
+                        "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    },
+                },
+                {
+                    "id": "11111111-1111-4111-8111-111111111111",
+                    "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    "text": "Another text",
+                    "metadata": {
+                        "source": "b",
+                        "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    },
+                },
             ])
+        repeated_text = manager.prepare_documents([
+            {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "text": "Repeated content",
+                "metadata": {
+                    "source": "a",
+                    "document_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                },
+            },
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                "text": "Repeated content",
+                "metadata": {
+                    "source": "b",
+                    "document_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                },
+            },
+        ])
+        self.assertEqual(len(repeated_text.items), 2)
     def test_document_exposes_json_output_with_text_and_metadata(self):
         document = Document(
             text="Extracted document text",

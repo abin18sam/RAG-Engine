@@ -4,22 +4,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
-from .cleaning import clean_text
+from .input_validator import InputValidator
 from .models import Chunk
-
-
-class ChunkInputSchema(BaseModel):
-    model_config = ConfigDict(extra="allow", strict=True)
-
-    id: str = Field(min_length=1)
-    text: str = Field(min_length=1)
-    metadata: Dict[str, Any] = Field(default_factory=dict)
-    position: Optional[int] = Field(default=None, ge=0)
-    previous_chunk_id: Optional[str] = None
-    next_chunk_id: Optional[str] = None
-    section_title: Optional[str] = None
 
 
 @dataclass
@@ -37,25 +23,23 @@ class EmbeddingBatch:
 class InputManager:
     """Validate and normalize documents and queries before embedding."""
 
+    def __init__(self, validator: Optional[InputValidator] = None):
+        self.validator = validator or InputValidator()
+
     def prepare_documents(
         self,
         chunks: Sequence[Union[Chunk, Mapping[str, Any], str]],
     ) -> EmbeddingBatch:
         if isinstance(chunks, (str, bytes, Chunk, Mapping)):
             raise TypeError("document input must be a sequence of document chunks")
-        if not chunks:
-            raise ValueError("document input cannot be empty")
-
-        items: List[EmbeddingText] = []
-        seen_ids = set()
-        seen_content = set()
-
-        for position, chunk in enumerate(chunks):
+        payloads = []
+        for chunk in chunks:
             if isinstance(chunk, Chunk):
                 payload = {
                     "id": chunk.id,
                     "text": chunk.text,
                     "metadata": dict(chunk.metadata),
+                    "document_id": chunk.metadata.get("document_id"),
                     "position": chunk.position,
                     "previous_chunk_id": chunk.previous_chunk_id,
                     "next_chunk_id": chunk.next_chunk_id,
@@ -75,47 +59,27 @@ class InputManager:
                     "document chunks must be Chunk objects, mappings, or JSON objects"
                 )
 
-            try:
-                validated = ChunkInputSchema.model_validate(payload)
-            except ValidationError as exc:
-                raise ValueError("invalid document chunk at index {}: {}".format(position, exc)) from exc
+            payloads.append(payload)
 
-            text = clean_text(validated.text)
-            if not text:
-                raise ValueError("document chunk text cannot be empty")
-
-            normalized = " ".join(text.casefold().split())
-            if validated.id in seen_ids:
-                raise ValueError("duplicate document chunk id: {}".format(validated.id))
-            if normalized in seen_content:
-                raise ValueError("duplicate document chunk content at index {}".format(position))
-
-            seen_ids.add(validated.id)
-            seen_content.add(normalized)
+        validated_chunks = self.validator.validate_documents(payloads)
+        items: List[EmbeddingText] = []
+        for validated in validated_chunks:
             metadata = dict(validated.metadata)
             metadata.update(
                 {
                     "chunk_id": validated.id,
-                    "position": (
-                        validated.position
-                        if validated.position is not None
-                        else position
-                    ),
+                    "position": validated.position,
                     "previous_chunk_id": validated.previous_chunk_id,
                     "next_chunk_id": validated.next_chunk_id,
                     "section_title": validated.section_title,
                 }
             )
-            items.append(EmbeddingText(text=text, metadata=metadata))
+            items.append(EmbeddingText(text=validated.text, metadata=metadata))
 
         return EmbeddingBatch(input_type="document", items=items)
 
     def prepare_query(self, query: str) -> EmbeddingBatch:
-        if not isinstance(query, str):
-            raise TypeError("query must be a string")
-        text = clean_text(query)
-        if not text:
-            raise ValueError("query cannot be empty")
+        text = self.validator.validate_query(query)
         return EmbeddingBatch(
             input_type="query",
             items=[EmbeddingText(text=text, metadata={"input_type": "query"})],
