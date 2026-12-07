@@ -38,6 +38,12 @@ from rag_ingestion.models import (
     IndexPersistenceError,
     IngestionError,
 )
+from rag_ingestion.model_manager import (
+    DEFAULT_MODEL_ID,
+    EmbeddingModelConfig,
+    EmbeddingSettings,
+    ModelManager,
+)
 from rag_ingestion.desktop import process_ingestion_queue
 from rag_ingestion.semantic_search import SemanticSearch
 
@@ -120,6 +126,170 @@ class FakeTokenizer:
 
 
 class IngestionTests(unittest.TestCase):
+    def test_model_manager_registers_selects_loads_switches_and_unloads_models(self):
+        created = []
+
+        def factory(model_id, config, batch_size):
+            model = (model_id, config, batch_size)
+            created.append(model)
+            return model
+
+        manager = ModelManager(model_factory=factory, batch_size=12)
+        manager.register_model(
+            "small-model",
+            EmbeddingModelConfig(
+                model_name="org/small-model",
+                dimensions=16,
+                max_sequence_length=128,
+                version="v1",
+            ),
+        )
+
+        self.assertIn("small-model", manager.list_models())
+        self.assertEqual(
+            manager.get_initialization_status("small-model").state,
+            "registered",
+        )
+        self.assertEqual(manager.get_model_version("small-model"), "v1")
+        self.assertTrue(
+            manager.check_compatibility(
+                "small-model",
+                required_dimensions=16,
+                required_max_sequence_length=100,
+            ).compatible
+        )
+        self.assertFalse(
+            manager.check_compatibility(
+                "small-model", required_dimensions=768
+            ).compatible
+        )
+
+        manager.select_model("small-model")
+        loaded = manager.request_model_load()
+        self.assertEqual(loaded, ("small-model", manager.get_model_config(), 12))
+        self.assertEqual(manager.get_initialization_status().state, "loaded")
+        self.assertTrue(manager.unload_model())
+        self.assertEqual(manager.get_initialization_status().state, "unloaded")
+        self.assertFalse(manager.unload_model())
+
+        switched = manager.switch_model(DEFAULT_MODEL_ID)
+        self.assertEqual(manager.active_model_id, DEFAULT_MODEL_ID)
+        self.assertEqual(switched[0], DEFAULT_MODEL_ID)
+        self.assertEqual(len(created), 2)
+
+    def test_model_manager_reports_failed_and_unavailable_models(self):
+        def failed_factory(_model_id, _config, _batch_size):
+            raise RuntimeError("load failed")
+
+        manager = ModelManager(model_factory=failed_factory)
+        with self.assertLogs("rag_ingestion.model_manager", level="ERROR"):
+            with self.assertRaisesRegex(RuntimeError, "load failed"):
+                manager.load_model()
+        status = manager.get_initialization_status()
+        self.assertEqual(status.state, "failed")
+        self.assertIn("load failed", status.error)
+
+        manager.register_model(
+            "future-provider",
+            EmbeddingModelConfig(provider="openai", model_name="embed-v1"),
+        )
+        self.assertFalse(manager.is_available("future-provider"))
+        compatibility = manager.check_compatibility("future-provider")
+        self.assertFalse(compatibility.compatible)
+        self.assertIn("not supported", compatibility.reasons[0])
+        with patch(
+            "rag_ingestion.model_manager.importlib.util.find_spec",
+            return_value=object(),
+        ):
+            self.assertTrue(manager.is_available(DEFAULT_MODEL_ID))
+
+    def test_nested_model_configuration_and_environment_selection(self):
+        config = IngestionConfig.from_mapping(
+            {
+                "embedding": {
+                    "active_model": "mpnet",
+                    "models": {
+                        "mpnet": {
+                            "provider": "sentence-transformers",
+                            "model_name": DEFAULT_EMBEDDING_MODEL,
+                            "dimensions": 768,
+                            "max_sequence_length": 384,
+                            "device": "auto",
+                            "normalize_embeddings": True,
+                            "version": "revision-1",
+                        },
+                        "mpnet-v2": {
+                            "provider": "sentence-transformers",
+                            "model_name": DEFAULT_EMBEDDING_MODEL,
+                            "dimensions": 768,
+                            "max_sequence_length": 384,
+                            "version": "revision-2",
+                        },
+                    },
+                }
+            },
+            environ={"RAG_EMBEDDING_ACTIVE_MODEL": "mpnet-v2"},
+        )
+
+        self.assertEqual(config.embedding.active_model, "mpnet-v2")
+        self.assertEqual(config.embedding.models["mpnet"].version, "revision-1")
+
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            EmbeddingSettings(active_model="missing", models={"known": {}})
+
+    def test_engine_loads_and_switches_configured_models(self):
+        settings = EmbeddingSettings(
+            active_model="first",
+            models={
+                "first": EmbeddingModelConfig(
+                    model_name="first", dimensions=16, version="v1"
+                ),
+                "second": EmbeddingModelConfig(
+                    model_name="second", dimensions=16, version="v2"
+                ),
+                "incompatible": EmbeddingModelConfig(
+                    model_name="incompatible", dimensions=32, version="v1"
+                ),
+            },
+        )
+        config = IngestionConfig(embedding=settings)
+        model_factory = lambda _manager, model_id, _config, _batch_size: TestEmbedder(
+            dimensions=16 if model_id != "incompatible" else 32
+        )
+        store = NumpyStore()
+        with patch.object(ModelManager, "_create_embedder", model_factory):
+            engine = RAGEngine.from_config(config, store=store)
+
+        self.assertEqual(engine.model_manager.active_model_id, "first")
+        self.assertEqual(engine.embedder.dimensions, 16)
+        engine.switch_embedding_model("second")
+        self.assertEqual(engine.model_manager.active_model_id, "second")
+        self.assertEqual(engine.ingest_text("Existing chunk content"), 1)
+        self.assertEqual(engine.store.embedding_model_id, "second")
+        self.assertEqual(engine.store.embedding_model_version, "v2")
+        with self.assertRaisesRegex(EmbeddingError, "Cannot switch"):
+            engine.switch_embedding_model("incompatible")
+        self.assertEqual(engine.model_manager.active_model_id, "second")
+        with self.assertRaisesRegex(EmbeddingError, "incompatible"):
+            engine.model_manager.switch_model("incompatible")
+        self.assertEqual(engine.model_manager.active_model_id, "second")
+
+        with patch.object(ModelManager, "_create_embedder", model_factory):
+            reopened = RAGEngine.from_config(config, store=engine.store)
+        self.assertEqual(reopened.model_manager.active_model_id, "second")
+
+        settings.active_model = "first"
+        with patch.object(ModelManager, "_create_embedder", model_factory):
+            with self.assertRaisesRegex(EmbeddingError, "does not match"):
+                RAGEngine.from_config(config, store=engine.store)
+
+        incompatible_store = NumpyStore()
+        incompatible_store.vectors = np.zeros((1, 4), dtype=np.float32)
+        incompatible_store.chunks = [Chunk(str(uuid4()), "existing chunk", {})]
+        with patch.object(ModelManager, "_create_embedder", model_factory):
+            with self.assertRaisesRegex(EmbeddingError, "existing index"):
+                RAGEngine.from_config(config, store=incompatible_store)
+
     def test_tokenizer_counts_tokens_and_batches_padded_ids_and_masks(self):
         tokenizer = TokenizerEngine(
             "test-model",
@@ -745,6 +915,49 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(vectors.shape, (1, 2))
         self.assertTrue(model.encode_options["normalize_embeddings"])
 
+    def test_model_configuration_applies_revision_normalization_and_dimensions(self):
+        class FakeModel:
+            def __init__(self):
+                self.encode_options = None
+
+            def get_sentence_embedding_dimension(self):
+                return 2
+
+            def encode(self, texts, **kwargs):
+                self.encode_options = kwargs
+                return np.asarray([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32)
+
+        model = FakeModel()
+        constructor_options = {}
+
+        def create_model(model_name, **kwargs):
+            constructor_options.update(kwargs)
+            return model
+
+        sentence_transformers = types.ModuleType("sentence_transformers")
+        sentence_transformers.SentenceTransformer = create_model
+        tokenizer = TokenizerEngine(
+            DEFAULT_EMBEDDING_MODEL,
+            max_length=5,
+            tokenizer=FakeTokenizer(),
+        )
+        with patch.dict(sys.modules, {"sentence_transformers": sentence_transformers}):
+            embedder = SentenceTransformerEmbedder(
+                tokenizer_engine=tokenizer,
+                normalize_embeddings=False,
+                expected_dimensions=2,
+                revision="revision-1",
+            )
+        embedder.preprocessor = TextPreprocessor(
+            PreprocessConfig(max_chars=20, dedupe=False)
+        )
+
+        vectors = embedder.embed(["First sentence. Second sentence."])
+
+        self.assertEqual(constructor_options["revision"], "revision-1")
+        self.assertFalse(model.encode_options["normalize_embeddings"])
+        np.testing.assert_allclose(vectors, [[1.0, 2.0]])
+
     def test_desktop_worker_continues_after_a_file_fails(self):
         class FakeEngine:
             def ingest_paths(self, paths):
@@ -789,7 +1002,11 @@ class IngestionTests(unittest.TestCase):
             store = NumpyStore(str(path))
             from rag_ingestion.models import Chunk
 
-            store.add_and_save([Chunk("old", "kept", {})], np.asarray([[1, 0]], dtype=np.float32))
+            store.add_and_save(
+                [Chunk("old", "kept", {})],
+                np.asarray([[1, 0]], dtype=np.float32),
+                embedding_model_id="old-model",
+            )
             original_bytes = path.read_bytes()
 
             import rag_ingestion.store as store_module
@@ -803,12 +1020,16 @@ class IngestionTests(unittest.TestCase):
                     store.add_and_save(
                         [Chunk("new", "not persisted", {})],
                         np.asarray([[0, 1]], dtype=np.float32),
+                        embedding_model_id="new-model",
                     )
             finally:
                 store_module.np.savez_compressed = original_save
             self.assertEqual(path.read_bytes(), original_bytes)
-            self.assertEqual([chunk.id for chunk in NumpyStore(str(path)).chunks], ["old"])
+            restored_store = NumpyStore(str(path))
+            self.assertEqual([chunk.id for chunk in restored_store.chunks], ["old"])
+            self.assertEqual(restored_store.embedding_model_id, "old-model")
             self.assertEqual([chunk.id for chunk in store.chunks], ["old"])
+            self.assertEqual(store.embedding_model_id, "old-model")
 
     def test_store_persists_chunk_order_and_context_fields(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -823,14 +1044,34 @@ class IngestionTests(unittest.TestCase):
                 next_chunk_id="next-id",
                 section_title="Getting started",
             )
-            store.add_and_save([chunk], np.asarray([[1, 0]], dtype=np.float32))
+            store.add_and_save(
+                [chunk],
+                np.asarray([[1, 0]], dtype=np.float32),
+                embedding_model_id="test-model",
+                embedding_model_version="revision-1",
+            )
 
-            restored = NumpyStore(str(path)).chunks[0]
+            restored_store = NumpyStore(str(path))
+            restored = restored_store.chunks[0]
 
             self.assertEqual(restored.position, 2)
             self.assertEqual(restored.previous_chunk_id, "previous-id")
             self.assertEqual(restored.next_chunk_id, "next-id")
             self.assertEqual(restored.section_title, "Getting started")
+            self.assertEqual(restored_store.embedding_model_id, "test-model")
+            self.assertEqual(
+                restored_store.embedding_model_version, "revision-1"
+            )
+
+            legacy_path = Path(folder) / "legacy.npz"
+            np.savez_compressed(
+                legacy_path,
+                vectors=np.zeros((0, 0), dtype=np.float32),
+                metadata=np.asarray("[]"),
+            )
+            legacy_store = NumpyStore(str(legacy_path))
+            self.assertIsNone(legacy_store.embedding_model_id)
+            self.assertIsNone(legacy_store.embedding_model_version)
 
     def test_chunker_never_exceeds_size(self):
         chunks = chunk_text("abcdefghijklmno\n\nshort", size=8, overlap=2)

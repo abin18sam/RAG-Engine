@@ -11,7 +11,6 @@ from .chunking import chunk_json_document
 from .cleaning import clean_text, normalized_content
 from .chunk_manager import ChunkManager
 from .config import IngestionConfig
-from .embeddings import DEFAULT_EMBEDDING_MODEL, SentenceTransformerEmbedder
 from .interfaces import Embedder, VectorStore
 from .loaders import load_document
 from .models import (
@@ -21,6 +20,7 @@ from .models import (
     Hit,
     LLMError,
 )
+from .model_manager import ModelManager
 from .retry import retry_call
 from .store import NumpyStore
 
@@ -50,14 +50,69 @@ class RAGEngine:
         store: Optional[VectorStore] = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     ) -> "RAGEngine":
-        if embedder is None:
-            model_name = config.embed_model
-            if model_name == "custom":
-                model_name = DEFAULT_EMBEDDING_MODEL
-            embedder = SentenceTransformerEmbedder(model_name)
         if store is None:
             store = NumpyStore(str(config.index_path))
-        return cls(embedder, store, config, system_prompt=system_prompt)
+        model_manager = None
+        if embedder is None:
+            required_dimensions = (
+                int(store.vectors.shape[1])
+                if isinstance(store, NumpyStore) and store.chunks
+                else None
+            )
+            if config.embedding is not None:
+                model_manager = ModelManager(
+                    settings=config.embedding,
+                    batch_size=config.embedding_batch_size,
+                    required_dimensions=required_dimensions,
+                )
+            else:
+                model_manager = ModelManager.from_legacy_model(
+                    config.embed_model,
+                    batch_size=config.embedding_batch_size,
+                    required_dimensions=required_dimensions,
+                )
+            if isinstance(store, NumpyStore):
+                model_id = model_manager.active_model_id
+                model_version = model_manager.get_model_version(model_id)
+                if store.chunks:
+                    if store.embedding_model_id is None:
+                        raise EmbeddingError(
+                            "The existing index does not record its embedding model; "
+                            "re-embed it with the configured model before using it"
+                        )
+                    if (
+                        store.embedding_model_id != model_id
+                        or store.embedding_model_version != model_version
+                    ):
+                        raise EmbeddingError(
+                            "Configured embedding model {!r} (version {!r}) does not "
+                            "match the existing index model {!r} (version {!r}); "
+                            "re-embed the index before switching".format(
+                                model_id,
+                                model_version,
+                                store.embedding_model_id,
+                                store.embedding_model_version,
+                            )
+                        )
+                    compatibility = model_manager.check_compatibility(
+                        model_id,
+                        required_dimensions=store.vectors.shape[1],
+                    )
+                    if not compatibility.compatible:
+                        raise EmbeddingError(
+                            "Configured embedding model is incompatible with the existing "
+                            "index: {}".format("; ".join(compatibility.reasons))
+                        )
+                else:
+                    store.set_embedding_model(model_id, model_version)
+            embedder = model_manager.load_model()
+        return cls(
+            embedder,
+            store,
+            config,
+            system_prompt=system_prompt,
+            model_manager=model_manager,
+        )
 
     def __init__(
         self,
@@ -66,14 +121,80 @@ class RAGEngine:
         config: Optional[IngestionConfig] = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         reranker: Optional[Callable[[str, List[Hit]], List[Hit]]] = None,
+        model_manager: Optional[ModelManager] = None,
     ):
         self.config = config or IngestionConfig()
-        self.embedder = embedder
+        self._embedder = None if model_manager is not None else embedder
+        self.model_manager = model_manager
         self.store = store
         self.system_prompt = system_prompt
         self.reranker = reranker
         self.chunk_manager = ChunkManager(self.config.chunk_size)
         self.logger = logging.getLogger("rag_ingestion.engine")
+
+    @property
+    def embedder(self) -> Embedder:
+        if self.model_manager is not None:
+            self._validate_active_model_index()
+            return self.model_manager.get_active_model()
+        if self._embedder is None:
+            raise RuntimeError("The engine has no active embedder")
+        return self._embedder
+
+    def switch_embedding_model(self, model_id: str) -> Embedder:
+        if self.model_manager is None:
+            raise RuntimeError(
+                "This engine was initialized with a custom embedder and has no model manager"
+            )
+        if isinstance(self.store, NumpyStore) and self.store.chunks:
+            target_version = self.model_manager.get_model_version(model_id)
+            if (
+                self.store.embedding_model_id != model_id
+                or self.store.embedding_model_version != target_version
+            ):
+                raise EmbeddingError(
+                    "Cannot switch embedding models while the index contains vectors; "
+                    "re-embed the index with the selected model"
+                )
+        dimensions = self._existing_index_dimensions()
+        model = self.model_manager.switch_model(
+            model_id, required_dimensions=dimensions
+        )
+        if isinstance(self.store, NumpyStore) and not self.store.chunks:
+            self.store.set_embedding_model(
+                model_id, self.model_manager.get_model_version(model_id)
+            )
+        return model
+
+    def unload_embedding_model(self, model_id: Optional[str] = None) -> bool:
+        if self.model_manager is None:
+            raise RuntimeError(
+                "This engine was initialized with a custom embedder and has no model manager"
+            )
+        return self.model_manager.unload_model(model_id)
+
+    def _existing_index_dimensions(self) -> Optional[int]:
+        if isinstance(self.store, NumpyStore) and self.store.chunks:
+            return int(self.store.vectors.shape[1])
+        return None
+
+    def _validate_active_model_index(self) -> None:
+        if (
+            self.model_manager is None
+            or not isinstance(self.store, NumpyStore)
+            or not self.store.chunks
+        ):
+            return
+        model_id = self.model_manager.active_model_id
+        model_version = self.model_manager.get_model_version(model_id)
+        if (
+            self.store.embedding_model_id != model_id
+            or self.store.embedding_model_version != model_version
+        ):
+            raise EmbeddingError(
+                "The active embedding model does not match the model used by the "
+                "existing index; re-embed the index before switching"
+            )
 
     def ingest_text(
         self, text: str, source: str = "text", metadata: Optional[Dict] = None
@@ -149,10 +270,27 @@ class RAGEngine:
 
         vectors = np.vstack(vector_batches)
         try:
-            self.store.add_and_save(prepared, vectors)
+            if self.model_manager is not None and isinstance(
+                self.store, NumpyStore
+            ):
+                model_id = self.model_manager.active_model_id
+                self.store.add_and_save(
+                    prepared,
+                    vectors,
+                    embedding_model_id=model_id,
+                    embedding_model_version=self.model_manager.get_model_version(
+                        model_id
+                    ),
+                )
+            else:
+                self.store.add_and_save(prepared, vectors)
         except Exception:
             self.logger.exception("Failed to add or persist the ingestion batch")
             raise
+        if self.model_manager is not None:
+            dimensions = self._existing_index_dimensions()
+            if dimensions is not None:
+                self.model_manager.required_dimensions = dimensions
         self.logger.info("Ingested %d chunk(s) from %d document(s)", len(prepared), len(documents))
         return len(prepared)
 

@@ -6,6 +6,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
+from .model_manager import EmbeddingSettings
+
 DEFAULT_CHUNK_SEPARATORS = ("\n\n", "\n", ". ", "? ", "! ", " ", "")
 
 
@@ -20,6 +22,7 @@ class IngestionConfig:
     )
     embedding_batch_size: int = 64
     embed_model: str = "hash"
+    embedding: Optional[EmbeddingSettings] = None
     llm_model: str = ""
     api_base_url: Optional[str] = None
     api_key_env: str = "OPENAI_API_KEY"
@@ -56,6 +59,12 @@ class IngestionConfig:
             raise ValueError("backoff_seconds cannot be negative")
         if not self.embed_model.strip():
             raise ValueError("embed_model cannot be empty")
+        if isinstance(self.embedding, Mapping):
+            self.embedding = EmbeddingSettings.from_mapping(self.embedding)
+        elif self.embedding is not None and not isinstance(
+            self.embedding, EmbeddingSettings
+        ):
+            raise TypeError("embedding must be a mapping or EmbeddingSettings")
         if not self.api_key_env.strip():
             raise ValueError("api_key_env cannot be empty")
         if self.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -99,9 +108,29 @@ class IngestionConfig:
         merged: Dict[str, Any] = dict(values)
         env = os.environ if environ is None else environ
         for name in valid:
+            if name == "embedding":
+                continue
             env_name = "RAG_" + name.upper()
             if env_name in env:
                 merged[name] = env[env_name]
+
+        active_model_env = env.get("RAG_EMBEDDING_ACTIVE_MODEL")
+        if active_model_env is not None:
+            current_embedding = merged.get("embedding")
+            if current_embedding is None:
+                current_embedding = EmbeddingSettings()
+            elif isinstance(current_embedding, Mapping):
+                current_embedding = EmbeddingSettings.from_mapping(
+                    current_embedding
+                )
+            if not isinstance(current_embedding, EmbeddingSettings):
+                raise TypeError(
+                    "embedding must be a mapping or EmbeddingSettings"
+                )
+            merged["embedding"] = EmbeddingSettings(
+                active_model=active_model_env,
+                models=dict(current_embedding.models),
+            )
 
         for name, value in list(merged.items()):
             if value is None:
@@ -126,6 +155,8 @@ class IngestionConfig:
                 if not isinstance(parsed, list):
                     raise ValueError("chunk_separators must be a list of strings")
                 merged[name] = parsed
+            elif name == "embedding" and isinstance(value, Mapping):
+                merged[name] = EmbeddingSettings.from_mapping(value)
             elif name == "ocr_scanned_pdfs":
                 if isinstance(value, bool):
                     continue

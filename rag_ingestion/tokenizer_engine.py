@@ -30,6 +30,7 @@ class TokenizerEngine:
         overflow_strategy: str = "split",
         padding: Union[bool, str] = True,
         tokenizer=None,
+        revision: Optional[str] = None,
     ):
         if not model_name.strip():
             raise ValueError("model_name cannot be empty")
@@ -48,7 +49,12 @@ class TokenizerEngine:
                     "`python -m pip install -e \".[semantic]\"`"
                 ) from exc
             try:
-                tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+                tokenizer_options = {"use_fast": True}
+                if revision is not None:
+                    tokenizer_options["revision"] = revision
+                tokenizer = AutoTokenizer.from_pretrained(
+                    model_name, **tokenizer_options
+                )
             except Exception as exc:
                 raise EmbeddingError(
                     "Could not load tokenizer for {!r}: {}".format(model_name, exc)
@@ -59,6 +65,7 @@ class TokenizerEngine:
         self.overflow_strategy = overflow_strategy
         self.padding = padding
         self.tokenizer = tokenizer
+        self.revision = revision
         self._special_token_count = tokenizer.num_special_tokens_to_add(pair=False)
         if self._special_token_count >= self.max_length:
             raise ValueError(

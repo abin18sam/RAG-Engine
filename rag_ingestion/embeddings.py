@@ -15,7 +15,7 @@ DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
 
 
 class SentenceTransformerEmbedder:
-    """Encode tokenizer-checked text as normalized dense vectors."""
+    """Encode tokenizer-checked text as optionally normalized dense vectors."""
 
     def __init__(
         self,
@@ -25,11 +25,24 @@ class SentenceTransformerEmbedder:
         max_seq_length: Optional[int] = None,
         overflow_strategy: str = "split",
         tokenizer_engine: Optional[TokenizerEngine] = None,
+        normalize_embeddings: bool = True,
+        expected_dimensions: Optional[int] = None,
+        revision: Optional[str] = None,
     ):
         if not model_name.strip():
             raise ValueError("model_name cannot be empty")
         if batch_size <= 0:
             raise ValueError("batch_size must be greater than zero")
+        if max_seq_length is not None and (
+            not isinstance(max_seq_length, int)
+            or isinstance(max_seq_length, bool)
+            or max_seq_length <= 0
+        ):
+            raise ValueError("max_seq_length must be greater than zero")
+        if not isinstance(normalize_embeddings, bool):
+            raise ValueError("normalize_embeddings must be a boolean")
+        if expected_dimensions is not None and expected_dimensions <= 0:
+            raise ValueError("expected_dimensions must be greater than zero")
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError as exc:
@@ -39,25 +52,54 @@ class SentenceTransformerEmbedder:
             ) from exc
 
         try:
-            self.model = SentenceTransformer(model_name, device=device)
+            model_options = {"device": device}
+            if revision is not None:
+                model_options["revision"] = revision
+            self.model = SentenceTransformer(model_name, **model_options)
         except Exception as exc:
             raise EmbeddingError(
                 "Could not load embedding model {!r}: {}".format(model_name, exc)
             ) from exc
         self.model_name = model_name
         self.batch_size = batch_size
+        self.normalize_embeddings = normalize_embeddings
+        self.expected_dimensions = expected_dimensions
+        self.revision = revision
+        model_max_seq_length = getattr(
+            self.model, "max_seq_length", DEFAULT_MAX_TOKEN_LENGTH
+        )
+        if max_seq_length is not None and max_seq_length > model_max_seq_length:
+            raise ValueError(
+                "max_seq_length cannot exceed the embedding model limit of {}".format(
+                    model_max_seq_length
+                )
+            )
         self.max_seq_length = (
-            max_seq_length
-            if max_seq_length is not None
-            else getattr(self.model, "max_seq_length", DEFAULT_MAX_TOKEN_LENGTH)
+            model_max_seq_length
+            if max_seq_length is None
+            else max_seq_length
         )
         self.tokenizer_engine = tokenizer_engine or TokenizerEngine(
             model_name=model_name,
             max_length=self.max_seq_length,
             overflow_strategy=overflow_strategy,
+            revision=revision,
         )
+        if self.tokenizer_engine.max_length > self.max_seq_length:
+            raise ValueError(
+                "tokenizer maximum length cannot exceed the embedding model limit"
+            )
         self.preprocessor = TextPreprocessor()
         LOGGER.info("Loaded sentence-transformer model %s", model_name)
+
+    @property
+    def embedding_dimension(self) -> Optional[int]:
+        get_dimension = getattr(
+            self.model, "get_sentence_embedding_dimension", None
+        )
+        if get_dimension is not None:
+            return get_dimension()
+        return self.expected_dimensions
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
         if not texts:
@@ -103,7 +145,7 @@ class SentenceTransformerEmbedder:
                 model_texts,
                 batch_size=self.batch_size,
                 convert_to_numpy=True,
-                normalize_embeddings=True,
+                normalize_embeddings=self.normalize_embeddings,
                 show_progress_bar=False,
             )
             vectors = np.asarray(vectors, dtype=np.float32)
@@ -119,6 +161,15 @@ class SentenceTransformerEmbedder:
             raise EmbeddingError(
                 "Embedding model returned invalid vector shape {}".format(vectors.shape)
             )
+        if (
+            self.expected_dimensions is not None
+            and vectors.shape[1] != self.expected_dimensions
+        ):
+            raise EmbeddingError(
+                "Embedding model returned {} dimensions; configuration requires {}".format(
+                    vectors.shape[1], self.expected_dimensions
+                )
+            )
 
         combined = np.zeros((len(texts), vectors.shape[1]), dtype=np.float32)
         counts = np.zeros(len(texts), dtype=np.float32)
@@ -126,8 +177,9 @@ class SentenceTransformerEmbedder:
             combined[origin] += vector
             counts[origin] += 1
         combined /= counts[:, None]
-        norms = np.linalg.norm(combined, axis=1, keepdims=True)
-        combined /= np.maximum(norms, 1e-12)
+        if self.normalize_embeddings:
+            norms = np.linalg.norm(combined, axis=1, keepdims=True)
+            combined /= np.maximum(norms, 1e-12)
         return combined
 
 """

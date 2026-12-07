@@ -9,6 +9,13 @@ from .engine import RAGEngine
 from .interfaces import Embedder, VectorStore
 from .loaders import load_document
 from .models import Chunk, Document, Hit
+from .model_manager import (
+    EmbeddingModelConfig,
+    EmbeddingSettings,
+    ModelCompatibility,
+    ModelInitializationStatus,
+    ModelManager,
+)
 from .semantic_search import SemanticSearch
 from .store import NumpyStore
 from .tokenizer_engine import TokenizedBatch, TokenizerEngine
@@ -17,6 +24,8 @@ __all__ = [
     "Chunk",
     "ChunkManager",
     "Document",
+    "EmbeddingModelConfig",
+    "EmbeddingSettings",
     "Embedder",
     "Hit",
     "IngestionConfig",
@@ -25,6 +34,9 @@ __all__ = [
     "InputManager",
     "InputValidator",
     "NumpyStore",
+    "ModelCompatibility",
+    "ModelInitializationStatus",
+    "ModelManager",
     "RAGEngine",
     "SemanticSearch",
     "SentenceTransformerEmbedder",

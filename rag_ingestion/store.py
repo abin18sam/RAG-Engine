@@ -26,6 +26,8 @@ class NumpyStore:
         self.path = Path(path) if path else None
         self.chunks: List[Chunk] = []
         self.vectors = np.zeros((0, 0), dtype=np.float32)
+        self.embedding_model_id: Optional[str] = None
+        self.embedding_model_version: Optional[str] = None
         if self.path and self.path.exists():
             self._load()
 
@@ -54,16 +56,42 @@ class NumpyStore:
             new_vectors if self.vectors.size == 0 else np.vstack((self.vectors, new_vectors))
         )
 
-    def add_and_save(self, chunks: Sequence[Chunk], vectors: np.ndarray) -> None:
+    def add_and_save(
+        self,
+        chunks: Sequence[Chunk],
+        vectors: np.ndarray,
+        embedding_model_id: Optional[str] = None,
+        embedding_model_version: Optional[str] = None,
+    ) -> None:
         previous_chunks = list(self.chunks)
         previous_vectors = self.vectors
+        previous_model_id = self.embedding_model_id
+        previous_model_version = self.embedding_model_version
         try:
+            if embedding_model_id is not None:
+                self.set_embedding_model(
+                    embedding_model_id, embedding_model_version
+                )
             self.add(chunks, vectors)
             self.save()
         except Exception:
             self.chunks = previous_chunks
             self.vectors = previous_vectors
+            self.embedding_model_id = previous_model_id
+            self.embedding_model_version = previous_model_version
             raise
+
+    def set_embedding_model(
+        self, model_id: str, version: Optional[str] = None
+    ) -> None:
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError("embedding model ID cannot be empty")
+        if version is not None and (
+            not isinstance(version, str) or not version.strip()
+        ):
+            raise ValueError("embedding model version cannot be empty")
+        self.embedding_model_id = model_id
+        self.embedding_model_version = version
 
     def search(self, vector: np.ndarray, k: int) -> List[Hit]:
         if k <= 0:
@@ -123,6 +151,12 @@ class NumpyStore:
                     temporary,
                     vectors=self.vectors,
                     metadata=np.asarray(json.dumps(metadata, ensure_ascii=False)),
+                    embedding_model_id=np.asarray(
+                        self.embedding_model_id or ""
+                    ),
+                    embedding_model_version=np.asarray(
+                        self.embedding_model_version or ""
+                    ),
                 )
                 temporary.flush()
                 os.fsync(temporary.fileno())
@@ -141,6 +175,16 @@ class NumpyStore:
             with np.load(str(self.path), allow_pickle=False) as archive:
                 vectors = np.asarray(archive["vectors"], dtype=np.float32)
                 metadata = json.loads(str(archive["metadata"].item()))
+                model_id = (
+                    str(archive["embedding_model_id"].item())
+                    if "embedding_model_id" in archive
+                    else ""
+                )
+                model_version = (
+                    str(archive["embedding_model_version"].item())
+                    if "embedding_model_version" in archive
+                    else ""
+                )
             if vectors.ndim != 2 or vectors.shape[0] != len(metadata):
                 raise ValueError("index metadata and vectors have inconsistent dimensions")
             chunks = [Chunk(**item) for item in metadata]
@@ -148,5 +192,7 @@ class NumpyStore:
                 raise ValueError("index contains NaN or infinite vectors")
             self.vectors = vectors
             self.chunks = chunks
+            self.embedding_model_id = model_id or None
+            self.embedding_model_version = model_version or None
         except Exception as exc:
             raise IndexPersistenceError("Could not load index {!s}: {}".format(self.path, exc)) from exc

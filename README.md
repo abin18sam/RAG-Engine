@@ -50,8 +50,9 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/metadata_manager.py` | Preserve source, position, offsets, and PDF page metadata |
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
+| `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
 | `rag_ingestion/tokenizer_engine.py` | Model-compatible token IDs, attention masks, batching, padding, and token-limit handling |
-| `rag_ingestion/store.py` | Persistent NumPy vector index and similarity search |
+| `rag_ingestion/store.py` | Persistent NumPy vector index, model identity, and similarity search |
 | `rag_ingestion/engine.py` | Orchestrate ingestion, retrieval, and optional answers |
 | `rag_ingestion/semantic_search.py` | Search facade accepting a caller-provided embedder |
 | `rag_ingestion/llm.py` | Optional OpenAI-compatible chat adapter |
@@ -111,11 +112,21 @@ config = IngestionConfig.from_yaml("rag_ingestion/config.example.yaml")
 
 Environment variables prefixed with `RAG_` override YAML values, for example
 `RAG_CHUNK_SIZE=600`, `RAG_INDEX_PATH=storage/index.npz`, or
-`RAG_OCR_SCANNED_PDFS=true`. API credentials are read from the environment
-variable named by `api_key_env` (default: `OPENAI_API_KEY`).
-The configured default embedder is `sentence-transformers/all-mpnet-base-v2`.
+`RAG_OCR_SCANNED_PDFS=true`. Select a registered embedding model with
+`RAG_EMBEDDING_ACTIVE_MODEL=all-mpnet-base-v2`. API credentials are read from
+the environment variable named by `api_key_env` (default: `OPENAI_API_KEY`).
+The example configuration registers `sentence-transformers/all-mpnet-base-v2`
+as `all-mpnet-base-v2`, including its dimensions, sequence limit, device,
+normalization behavior, and optional Hugging Face revision (`version`). A null
+version uses the provider's default revision; pin a commit or tag when
+reproducible embeddings are required.
 Install the optional model dependency with `python -m pip install -e ".[semantic]"`.
 The model downloads on first use.
+
+The legacy top-level `embed_model` string is still accepted when no nested
+`embedding` section is configured. The model manager currently loads
+Sentence Transformers models; other providers can be registered in the
+configuration but report unavailable until a provider loader is implemented.
 
 ## Use
 
@@ -160,10 +171,21 @@ print(engine.context("How do I reset my password?"))
 
 `ingest_directory()` reads from the configured `data_dir`; pass a directory to
 override it. `RAGEngine.from_config()` loads the configured Sentence Transformer
-and opens the configured index path. Pass `embedder=...` to use your own
+through the model manager and opens the configured index path. Model
+availability reports whether the provider and its Python dependency are
+available without downloading model weights; loading status captures actual
+initialization success or failure. Pass `embedder=...` to use your own
 implementation of the `Embedder` protocol. `openai_compatible_llm(config)`
 creates an OpenAI-compatible chat callable; `RAGEngine.answer(query, llm)`
 retries failed model requests using the configured bounded exponential backoff.
+When the engine uses its configured model manager, inspect model status with
+`engine.model_manager.get_initialization_status()` and switch with
+`engine.switch_embedding_model("another-model-id")`. Switching against a
+non-empty index is rejected unless the indexed model ID and revision match;
+different models or revisions need a newly embedded index, even if their
+vector dimensions happen to match. NumPy indexes persist this model identity
+so incompatible configurations are detected on startup. Existing indexes
+created before model identity was recorded must be re-embedded into a new index.
 
 ## Embeddings and semantic search
 
