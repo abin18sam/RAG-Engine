@@ -378,16 +378,6 @@ class BatchProcessor:
                 nonlocal attempts
                 attempts += 1
                 batch_vectors = encode(start, end)
-                expected_dimensions = (
-                    vectors.shape[1]
-                    if vectors is not None
-                    else self.generator.embedding_dimension
-                )
-                EmbeddingGenerator._validate_vectors(
-                    batch_vectors,
-                    end - start,
-                    expected_dimensions,
-                )
                 if (
                     vectors is not None
                     and batch_vectors.shape[1] != vectors.shape[1]

@@ -21,6 +21,7 @@ from rag_ingestion import (
     BatchProcessor,
     NumpyStore,
     RAGEngine,
+    VectorProcessor,
 )
 from rag_ingestion.chunking import chunk_json_document, chunk_text
 from rag_ingestion.cleaning import clean_text, normalized_content
@@ -130,6 +131,50 @@ class FakeTokenizer:
 
 
 class IngestionTests(unittest.TestCase):
+    def test_vector_processor_normalizes_and_standardizes_numeric_vectors(self):
+        processor = VectorProcessor(expected_dimensions=2)
+
+        result = processor.process(
+            np.asarray([[3.0, 4.0], [-5.0, 0.0]], dtype=np.float64),
+            expected_rows=2,
+        )
+
+        self.assertEqual(result.shape, (2, 2))
+        self.assertEqual(result.dtype, np.float32)
+        self.assertTrue(result.flags.c_contiguous)
+        np.testing.assert_allclose(result, [[0.6, 0.8], [-1.0, 0.0]])
+        np.testing.assert_allclose(np.linalg.norm(result, axis=1), [1.0, 1.0])
+
+    def test_vector_processor_rejects_invalid_and_zero_vectors(self):
+        processor = VectorProcessor(expected_dimensions=2)
+
+        with self.assertRaisesRegex(EmbeddingError, "dimensions"):
+            processor.process([[1.0, 2.0, 3.0]])
+        with self.assertRaisesRegex(EmbeddingError, "finite"):
+            processor.process([[float("nan"), 1.0]])
+        with self.assertRaisesRegex(EmbeddingError, "Zero-length"):
+            processor.process([[0.0, 0.0]])
+        with self.assertRaisesRegex(EmbeddingError, "real numeric"):
+            processor.process([["1", "2"]])
+        with self.assertRaisesRegex(EmbeddingError, "real numeric"):
+            processor.process([[1.0 + 2.0j, 3.0 + 0.0j]])
+
+        preserved = VectorProcessor(
+            expected_dimensions=2,
+            normalize_embeddings=False,
+        ).process([[3.0, 4.0]])
+        np.testing.assert_array_equal(preserved, [[3.0, 4.0]])
+
+    def test_embedding_generator_rejects_zero_vectors(self):
+        class ZeroEmbedder:
+            embedding_dimension = 2
+
+            def embed(self, texts):
+                return np.zeros((len(texts), 2), dtype=np.float32)
+
+        with self.assertRaisesRegex(EmbeddingError, "Zero-length"):
+            EmbeddingGenerator(ZeroEmbedder()).embed_text("some text")
+
     def test_batch_processor_tracks_order_progress_and_document_metadata(self):
         class FakeEmbedder:
             embedding_dimension = 2
@@ -1429,6 +1474,8 @@ class IngestionTests(unittest.TestCase):
 
         self.assertEqual(vectors.shape, (1, 2))
         self.assertTrue(model.encode_options["normalize_embeddings"])
+        np.testing.assert_allclose(vectors, [[0.6, 0.8]])
+        np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), [1.0])
 
     def test_model_configuration_applies_revision_normalization_and_dimensions(self):
         class FakeModel:

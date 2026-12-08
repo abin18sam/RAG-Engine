@@ -9,6 +9,7 @@ import numpy as np
 from .input_manager import EmbeddingText, InputManager
 from .interfaces import Embedder
 from .models import Chunk, EmbeddingError
+from .vector_processor import VectorProcessor
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class EmbeddingGenerator:
         embedder: Embedder,
         input_manager: Optional[InputManager] = None,
         batch_size: Optional[int] = None,
+        vector_processor: Optional[VectorProcessor] = None,
     ):
         self.embedder = embedder
         self.input_manager = input_manager or InputManager()
@@ -44,7 +46,14 @@ class EmbeddingGenerator:
             or configured_batch_size <= 0
         ):
             raise ValueError("batch_size must be greater than zero")
+        if vector_processor is not None and not isinstance(
+            vector_processor, VectorProcessor
+        ):
+            raise TypeError("vector_processor must be a VectorProcessor")
         self.batch_size = configured_batch_size
+        self.vector_processor = vector_processor or VectorProcessor(
+            normalize_embeddings=False
+        )
 
     def embed_text(self, text: str) -> np.ndarray:
         """Return one vector for one text."""
@@ -75,11 +84,9 @@ class EmbeddingGenerator:
                 raise ValueError("text is not valid UTF-8") from exc
 
         batches = []
-        expected_dimensions = self._expected_dimensions()
         for offset in range(0, len(texts), self.batch_size):
             batch = list(texts[offset:offset + self.batch_size])
             vectors = self._encode(batch, task="generic")
-            self._validate_vectors(vectors, len(batch), expected_dimensions)
             if batches and vectors.shape[1] != batches[0].shape[1]:
                 raise EmbeddingError(
                     "Embedding dimensions changed between generator batches"
@@ -147,12 +154,10 @@ class EmbeddingGenerator:
         document_ids: List[Optional[str]],
     ) -> GeneratedEmbeddingBatch:
         vector_batches = []
-        expected_dimensions = self._expected_dimensions()
         for offset in range(0, len(items), self.batch_size):
             batch = items[offset:offset + self.batch_size]
             texts = [item.text for item in batch]
             vectors = self._encode(texts, task=input_type)
-            self._validate_vectors(vectors, len(batch), expected_dimensions)
             if vector_batches and vectors.shape[1] != vector_batches[0].shape[1]:
                 raise EmbeddingError(
                     "Embedding dimensions changed between generator batches"
@@ -185,40 +190,19 @@ class EmbeddingGenerator:
             vectors = method(texts)
         else:
             vectors = self.embedder.embed(texts)
-        try:
-            return np.asarray(vectors, dtype=np.float32)
-        except (TypeError, ValueError) as exc:
-            raise EmbeddingError(
-                "Embedding generator received non-numeric vectors"
-            ) from exc
+        return self.vector_processor.process(
+            vectors,
+            expected_rows=len(texts),
+            expected_dimensions=self._expected_dimensions(),
+        )
 
     def _expected_dimensions(self) -> Optional[int]:
         dimensions = getattr(self.embedder, "embedding_dimension", None)
-        return dimensions if isinstance(dimensions, int) and dimensions > 0 else None
+        return (
+            dimensions
+            if isinstance(dimensions, int)
+            and not isinstance(dimensions, bool)
+            and dimensions > 0
+            else None
+        )
 
-    @staticmethod
-    def _validate_vectors(
-        vectors: np.ndarray,
-        expected_rows: int,
-        expected_dimensions: Optional[int],
-    ) -> None:
-        if (
-            vectors.ndim != 2
-            or vectors.shape[0] != expected_rows
-            or vectors.shape[1] == 0
-            or not np.isfinite(vectors).all()
-        ):
-            raise EmbeddingError(
-                "Embedder returned invalid vector shape {}; expected ({}, dimensions)".format(
-                    vectors.shape, expected_rows
-                )
-            )
-        if (
-            expected_dimensions is not None
-            and vectors.shape[1] != expected_dimensions
-        ):
-            raise EmbeddingError(
-                "Embedder returned {} dimensions; expected {}".format(
-                    vectors.shape[1], expected_dimensions
-                )
-            )

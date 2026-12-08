@@ -10,6 +10,7 @@ import numpy as np
 from .models import EmbeddingError
 from .model_loader import ModelLoader
 from .tokenizer_engine import DEFAULT_MAX_TOKEN_LENGTH, TokenizerEngine
+from .vector_processor import VectorProcessor
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-mpnet-base-v2"
@@ -65,6 +66,10 @@ class SentenceTransformerEmbedder:
         self.batch_size = batch_size
         self.normalize_embeddings = normalize_embeddings
         self.expected_dimensions = expected_dimensions
+        self.vector_processor = VectorProcessor(
+            expected_dimensions=self.embedding_dimension,
+            normalize_embeddings=False,
+        )
         self.revision = revision
         self.max_seq_length = (
             loaded.status.max_sequence_length
@@ -182,7 +187,9 @@ class SentenceTransformerEmbedder:
                 )
             )
 
-        combined = np.zeros((len(texts), vectors.shape[1]), dtype=np.float32)
+        combined: np.ndarray = np.zeros(
+            (len(texts), vectors.shape[1]), dtype=np.float32
+        )
         counts = np.zeros(len(texts), dtype=np.float32)
         for vector, origin in zip(vectors, origins):
             combined[origin] += vector
@@ -191,7 +198,10 @@ class SentenceTransformerEmbedder:
         if self.normalize_embeddings:
             norms = np.linalg.norm(combined, axis=1, keepdims=True)
             combined /= np.maximum(norms, 1e-12)
-        return combined
+        return self.vector_processor.process(
+            combined,
+            expected_rows=len(texts),
+        )
 
 """
 text_preprocessor.py - cleans text BEFORE it goes to the embedding model.

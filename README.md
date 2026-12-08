@@ -51,6 +51,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
 | `rag_ingestion/embedding_generator.py` | Generate batched document/query vectors while preserving chunk, document, and query IDs |
+| `rag_ingestion/vector_processor.py` | Standardize vector dtype and layout; validate dimensions, finite values, and zero vectors |
 | `rag_ingestion/batch_processor.py` | Track batch progress, retry failed batches, and recover partial results |
 | `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
 | `rag_ingestion/model_loader.py` | Initialize pretrained models, associated tokenizers, devices, dimensions, and readiness once |
@@ -236,6 +237,26 @@ Sentence Transformers' `encode_document()` and `encode_query()` when available,
 falling back to `encode()` for older versions and compatible models. The
 generator validates vector shapes and dimensions, batches inputs, and returns
 the vectors together with their IDs and metadata.
+
+`VectorProcessor` provides the Step 9 output boundary: it converts real numeric
+vectors to contiguous `float32`, verifies row and dimension counts, rejects
+non-finite and zero-length vectors, and L2-normalizes by default. The Sentence
+Transformer path retains its existing `normalize_embeddings` configuration and
+runs its final vectors through the same integrity checks. `EmbeddingGenerator`
+also validates provider output without changing a provider's normalization
+policy; pass a processor explicitly when arbitrary embedder output should be
+normalized:
+
+```python
+from rag_ingestion import EmbeddingGenerator, VectorProcessor
+
+generator = EmbeddingGenerator(
+    engine.embedder,
+    vector_processor=VectorProcessor(expected_dimensions=768),
+)
+result = generator.embed_documents(chunks)
+print(result.vectors.dtype, result.vectors.shape)
+```
 
 For Step 8 batch management, create a processor around the same generator:
 
