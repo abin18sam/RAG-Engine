@@ -7,7 +7,8 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from .models import EmbeddingError, MissingDependencyError
+from .models import EmbeddingError
+from .model_loader import ModelLoader
 from .tokenizer_engine import DEFAULT_MAX_TOKEN_LENGTH, TokenizerEngine
 
 LOGGER = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ class SentenceTransformerEmbedder:
         normalize_embeddings: bool = True,
         expected_dimensions: Optional[int] = None,
         revision: Optional[str] = None,
+        model_loader: Optional[ModelLoader] = None,
     ):
         if not model_name.strip():
             raise ValueError("model_name cannot be empty")
@@ -43,47 +45,37 @@ class SentenceTransformerEmbedder:
             raise ValueError("normalize_embeddings must be a boolean")
         if expected_dimensions is not None and expected_dimensions <= 0:
             raise ValueError("expected_dimensions must be greater than zero")
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as exc:
-            raise MissingDependencyError(
-                "SentenceTransformerEmbedder requires sentence-transformers; "
-                "install it with `pip install -e \".[semantic]\"`"
-            ) from exc
-
-        try:
-            model_options = {"device": device}
-            if revision is not None:
-                model_options["revision"] = revision
-            self.model = SentenceTransformer(model_name, **model_options)
-        except Exception as exc:
-            raise EmbeddingError(
-                "Could not load embedding model {!r}: {}".format(model_name, exc)
-            ) from exc
+        self.model_loader = model_loader or ModelLoader()
+        loaded = self.model_loader.load(
+            model_name=model_name,
+            device=device,
+            revision=revision,
+            max_sequence_length=max_seq_length,
+            expected_dimensions=expected_dimensions,
+            associated_tokenizer=(
+                getattr(tokenizer_engine, "tokenizer", None)
+                if tokenizer_engine is not None
+                else None
+            ),
+        )
+        self.model = loaded.model
+        self.loader_status = loaded.status
+        self.model_configuration = loaded.configuration
         self.model_name = model_name
         self.batch_size = batch_size
         self.normalize_embeddings = normalize_embeddings
         self.expected_dimensions = expected_dimensions
         self.revision = revision
-        model_max_seq_length = getattr(
-            self.model, "max_seq_length", DEFAULT_MAX_TOKEN_LENGTH
-        )
-        if max_seq_length is not None and max_seq_length > model_max_seq_length:
-            raise ValueError(
-                "max_seq_length cannot exceed the embedding model limit of {}".format(
-                    model_max_seq_length
-                )
-            )
         self.max_seq_length = (
-            model_max_seq_length
-            if max_seq_length is None
-            else max_seq_length
+            loaded.status.max_sequence_length
+            or getattr(self.model, "max_seq_length", DEFAULT_MAX_TOKEN_LENGTH)
         )
         self.tokenizer_engine = tokenizer_engine or TokenizerEngine(
             model_name=model_name,
             max_length=self.max_seq_length,
             overflow_strategy=overflow_strategy,
             revision=revision,
+            tokenizer=loaded.tokenizer,
         )
         if self.tokenizer_engine.max_length > self.max_seq_length:
             raise ValueError(

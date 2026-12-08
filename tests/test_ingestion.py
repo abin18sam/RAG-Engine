@@ -44,6 +44,7 @@ from rag_ingestion.model_manager import (
     EmbeddingSettings,
     ModelManager,
 )
+from rag_ingestion.model_loader import ModelLoader
 from rag_ingestion.desktop import process_ingestion_queue
 from rag_ingestion.semantic_search import SemanticSearch
 
@@ -126,6 +127,132 @@ class FakeTokenizer:
 
 
 class IngestionTests(unittest.TestCase):
+    def test_model_loader_resolves_hardware_loads_tokenizer_and_reuses_instance(self):
+        class FakeCuda:
+            @staticmethod
+            def is_available():
+                return True
+
+        class FakeTorch:
+            cuda = FakeCuda()
+
+        class FakeLoadedModel:
+            max_seq_length = 384
+
+            def __init__(self):
+                self.selected_device = None
+                self.tokenizer = FakeTokenizer()
+
+            def to(self, device):
+                self.selected_device = device
+                return self
+
+            def get_sentence_embedding_dimension(self):
+                return 768
+
+            def encode(self, texts, **kwargs):
+                return np.asarray([[1.0] * 768], dtype=np.float32)
+
+        created = []
+
+        def model_factory(model_name, **options):
+            created.append((model_name, options))
+            return FakeLoadedModel()
+
+        loader = ModelLoader(
+            model_factory=model_factory,
+            torch_module=FakeTorch(),
+        )
+        loaded = loader.load(
+            DEFAULT_EMBEDDING_MODEL,
+            device="auto",
+            expected_dimensions=768,
+            max_sequence_length=384,
+        )
+        reused = loader.load(
+            DEFAULT_EMBEDDING_MODEL,
+            device="auto",
+            expected_dimensions=768,
+            max_sequence_length=384,
+        )
+
+        self.assertIs(loaded.model, reused.model)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0][1]["device"], "cuda")
+        self.assertEqual(loaded.status.selected_device, "cuda")
+        self.assertTrue(loaded.status.cpu_available)
+        self.assertTrue(loaded.status.gpu_available)
+        self.assertTrue(loaded.status.ready)
+        self.assertEqual(loaded.status.dimensions, 768)
+        self.assertIs(loaded.tokenizer, loaded.model.tokenizer)
+        self.assertTrue(loader.is_ready(DEFAULT_EMBEDDING_MODEL, device="auto"))
+        self.assertEqual(loader.unload(DEFAULT_EMBEDDING_MODEL), 1)
+        self.assertFalse(loader.is_ready(DEFAULT_EMBEDDING_MODEL, device="auto"))
+
+    def test_model_loader_handles_cpu_and_loading_failures(self):
+        class FakeCpuTorch:
+            class cuda:
+                @staticmethod
+                def is_available():
+                    return False
+
+        loader = ModelLoader(
+            model_factory=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                RuntimeError("weights unavailable")
+            ),
+            torch_module=FakeCpuTorch(),
+        )
+
+        with self.assertRaisesRegex(EmbeddingError, "weights unavailable"):
+            loader.load(
+                "cpu-model",
+                device="cpu",
+                associated_tokenizer=FakeTokenizer(),
+            )
+
+        status = loader.get_status("cpu-model", device="cpu")
+        self.assertFalse(status.ready)
+        self.assertEqual(status.state, "failed")
+        self.assertFalse(status.gpu_available)
+        self.assertEqual(status.selected_device, "cpu")
+
+        with self.assertRaisesRegex(EmbeddingError, "CUDA"):
+            loader.load(
+                "cuda-model",
+                device="cuda",
+                associated_tokenizer=FakeTokenizer(),
+            )
+
+    def test_model_loader_verifies_dimension_mismatch(self):
+        class FakeModel:
+            max_seq_length = 384
+
+            def get_sentence_embedding_dimension(self):
+                return 384
+
+            def encode(self, texts, **_kwargs):
+                return np.ones((len(texts), 384), dtype=np.float32)
+
+        loader = ModelLoader(
+            model_factory=lambda *_args, **_kwargs: FakeModel(),
+            torch_module=types.SimpleNamespace(
+                cuda=types.SimpleNamespace(
+                    is_available=lambda: False,
+                )
+            ),
+        )
+
+        with self.assertRaisesRegex(EmbeddingError, "384 dimensions"):
+            loader.load(
+                "wrong-dimension-model",
+                device="cpu",
+                expected_dimensions=768,
+                associated_tokenizer=FakeTokenizer(),
+            )
+        status = loader.get_status("wrong-dimension-model", device="cpu")
+        self.assertEqual(status.state, "failed")
+        self.assertIn("configuration requires 768", status.error)
+
     def test_model_manager_registers_selects_loads_switches_and_unloads_models(self):
         created = []
 
@@ -925,6 +1052,8 @@ class IngestionTests(unittest.TestCase):
 
             def encode(self, texts, **kwargs):
                 self.encode_options = kwargs
+                if texts == ["embedding model initialization probe"]:
+                    return np.asarray([[1.0, 1.0]], dtype=np.float32)
                 return np.asarray([[2.0, 0.0], [0.0, 4.0]], dtype=np.float32)
 
         model = FakeModel()
@@ -954,7 +1083,12 @@ class IngestionTests(unittest.TestCase):
 
         vectors = embedder.embed(["First sentence. Second sentence."])
 
-        self.assertEqual(constructor_options["revision"], "revision-1")
+        self.assertEqual(
+            constructor_options["model_kwargs"]["revision"], "revision-1"
+        )
+        self.assertEqual(
+            constructor_options["tokenizer_kwargs"]["revision"], "revision-1"
+        )
         self.assertFalse(model.encode_options["normalize_embeddings"])
         np.testing.assert_allclose(vectors, [[1.0, 2.0]])
 

@@ -16,6 +16,7 @@ from .model_manager import (
     ModelInitializationStatus,
     ModelManager,
 )
+from .model_loader import LoadedEmbeddingModel, ModelLoader, ModelLoadStatus
 from .semantic_search import SemanticSearch
 from .store import NumpyStore
 from .tokenizer_engine import TokenizedBatch, TokenizerEngine
@@ -37,6 +38,9 @@ __all__ = [
     "ModelCompatibility",
     "ModelInitializationStatus",
     "ModelManager",
+    "LoadedEmbeddingModel",
+    "ModelLoader",
+    "ModelLoadStatus",
     "RAGEngine",
     "SemanticSearch",
     "SentenceTransformerEmbedder",

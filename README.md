@@ -51,6 +51,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
 | `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
+| `rag_ingestion/model_loader.py` | Initialize pretrained models, associated tokenizers, devices, dimensions, and readiness once |
 | `rag_ingestion/tokenizer_engine.py` | Model-compatible token IDs, attention masks, batching, padding, and token-limit handling |
 | `rag_ingestion/store.py` | Persistent NumPy vector index, model identity, and similarity search |
 | `rag_ingestion/engine.py` | Orchestrate ingestion, retrieval, and optional answers |
@@ -178,6 +179,12 @@ initialization success or failure. Pass `embedder=...` to use your own
 implementation of the `Embedder` protocol. `openai_compatible_llm(config)`
 creates an OpenAI-compatible chat callable; `RAGEngine.answer(query, llm)`
 retries failed model requests using the configured bounded exponential backoff.
+The `ModelLoader` resolves `auto` devices to an available CUDA GPU, Apple MPS,
+or CPU. It initializes the selected pretrained model and associated tokenizer,
+moves the model to the selected device, verifies its embedding dimensions and
+sequence configuration, and caches the ready instance for reuse. Loading
+failures are returned as explicit embedding errors with failed readiness
+status instead of silently falling back.
 When the engine uses its configured model manager, inspect model status with
 `engine.model_manager.get_initialization_status()` and switch with
 `engine.switch_embedding_model("another-model-id")`. Switching against a
