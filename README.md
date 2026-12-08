@@ -50,6 +50,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/metadata_manager.py` | Preserve source, position, offsets, and PDF page metadata |
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
+| `rag_ingestion/embedding_generator.py` | Generate batched document/query vectors while preserving chunk, document, and query IDs |
 | `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
 | `rag_ingestion/model_loader.py` | Initialize pretrained models, associated tokenizers, devices, dimensions, and readiness once |
 | `rag_ingestion/tokenizer_engine.py` | Model-compatible token IDs, attention masks, batching, padding, and token-limit handling |
@@ -207,6 +208,33 @@ search = SemanticSearch(embedder=engine.embedder, config=config)
 search.add_text("This role allows remote work.", source="policy")
 hits = search.search("Can I work from home?", k=3)
 ```
+
+For explicit Step 7 generation, reuse the engine's active embedder and its
+already-loaded model:
+
+```python
+from rag_ingestion import EmbeddingGenerator
+
+generator = EmbeddingGenerator(engine.embedder, batch_size=32)
+document_vectors = generator.embed_documents(chunks)
+print(document_vectors.vectors.shape)
+print(document_vectors.ids)          # chunk IDs, in input order
+print(document_vectors.document_ids) # source document IDs
+
+query_vectors = generator.embed_query(
+    "How do I reset my password?",
+    query_id="request-123",
+)
+print(query_vectors.vectors.shape)   # (1, 768) for all-mpnet-base-v2
+print(query_vectors.ids)             # ["request-123"]
+```
+
+`EmbeddingGenerator` also offers `embed_text()` and `embed_texts()` for
+unstructured single or multiple texts. Document and query generation use
+Sentence Transformers' `encode_document()` and `encode_query()` when available,
+falling back to `encode()` for older versions and compatible models. The
+generator validates vector shapes and dimensions, batches inputs, and returns
+the vectors together with their IDs and metadata.
 
 The facade embeds documents and queries, then ranks matches by cosine
 similarity. The model is trained for sentence-level similarity tasks and maps

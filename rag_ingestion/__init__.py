@@ -4,6 +4,7 @@ from .config import IngestionConfig
 from .input_manager import EmbeddingBatch, EmbeddingText, InputManager
 from .input_validator import InputValidator
 from .chunk_manager import ChunkManager
+from .embedding_generator import EmbeddingGenerator, GeneratedEmbeddingBatch
 from .embeddings import SentenceTransformerEmbedder
 from .engine import RAGEngine
 from .interfaces import Embedder, VectorStore
@@ -28,6 +29,8 @@ __all__ = [
     "EmbeddingModelConfig",
     "EmbeddingSettings",
     "Embedder",
+    "EmbeddingGenerator",
+    "GeneratedEmbeddingBatch",
     "Hit",
     "IngestionConfig",
     "EmbeddingBatch",

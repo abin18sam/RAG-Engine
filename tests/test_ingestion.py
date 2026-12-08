@@ -6,7 +6,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 from unittest.mock import patch
 
 import numpy as np
@@ -24,6 +24,7 @@ from rag_ingestion.chunking import chunk_json_document, chunk_text
 from rag_ingestion.cleaning import clean_text, normalized_content
 from rag_ingestion.chunk_manager import ChunkManager
 from rag_ingestion.chunk_validator import ChunkValidator
+from rag_ingestion.embedding_generator import EmbeddingGenerator
 from rag_ingestion.embeddings import (
     DEFAULT_EMBEDDING_MODEL,
     PreprocessConfig,
@@ -127,6 +128,179 @@ class FakeTokenizer:
 
 
 class IngestionTests(unittest.TestCase):
+    def test_embedding_generator_batches_documents_and_preserves_chunk_identity(self):
+        class FakeEmbedder:
+            model_name = "fake-model"
+            revision = "test-revision"
+            embedding_dimension = 2
+
+            def __init__(self):
+                self.document_batches = []
+                self.query_batches = []
+                self.generic_batches = []
+
+            def embed(self, texts):
+                self.generic_batches.append(list(texts))
+                return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+            def embed_documents(self, texts):
+                self.document_batches.append(list(texts))
+                return np.asarray(
+                    [[float(index + 1), 0.0] for index, _ in enumerate(texts)],
+                    dtype=np.float32,
+                )
+
+            def embed_queries(self, texts):
+                self.query_batches.append(list(texts))
+                return np.asarray([[0.0, 1.0] for _ in texts], dtype=np.float32)
+
+        embedder = FakeEmbedder()
+        generator = EmbeddingGenerator(embedder, batch_size=2)
+        document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        chunks = [
+            {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "document_id": document_id,
+                "text": "first chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 0,
+            },
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "document_id": document_id,
+                "text": "second chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 1,
+            },
+            {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "document_id": document_id,
+                "text": "third chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 2,
+            },
+        ]
+
+        result = generator.embed_documents(chunks)
+
+        self.assertEqual(result.input_type, "document")
+        self.assertEqual(result.vectors.shape, (3, 2))
+        self.assertEqual([len(batch) for batch in embedder.document_batches], [2, 1])
+        self.assertEqual(
+            result.ids,
+            [
+                "11111111-1111-4111-8111-111111111111",
+                "22222222-2222-4222-8222-222222222222",
+                "33333333-3333-4333-8333-333333333333",
+            ],
+        )
+        self.assertEqual(result.document_ids, [document_id] * 3)
+        self.assertEqual(result.metadata[1]["position"], 1)
+        self.assertEqual(result.model_name, "fake-model")
+        self.assertEqual(result.model_revision, "test-revision")
+
+    def test_embedding_generator_preserves_query_id_and_offers_general_text_api(self):
+        class FakeEmbedder:
+            embedding_dimension = 2
+
+            def __init__(self):
+                self.queries = []
+                self.generic_batches = []
+
+            def embed(self, texts):
+                self.generic_batches.append(list(texts))
+                return np.asarray([[1.0, 2.0] for _ in texts], dtype=np.float32)
+
+            def embed_queries(self, texts):
+                self.queries.extend(texts)
+                return np.asarray([[0.0, 1.0] for _ in texts], dtype=np.float32)
+
+        embedder = FakeEmbedder()
+        generator = EmbeddingGenerator(embedder, batch_size=2)
+        result = generator.embed_batch(
+            "query", "  Where is the project configuration?  ", query_id="query-42"
+        )
+        vector = generator.embed_text("one text")
+        vectors = generator.embed_texts(["first", "second", "third"])
+
+        self.assertEqual(result.ids, ["query-42"])
+        self.assertIsNone(result.document_ids[0])
+        self.assertEqual(result.metadata[0]["input_type"], "query")
+        self.assertEqual(result.metadata[0]["query_id"], "query-42")
+        self.assertEqual(embedder.queries, ["Where is the project configuration?"])
+        self.assertEqual(result.vectors.shape, (1, 2))
+        self.assertEqual(vector.shape, (2,))
+        self.assertEqual(vectors.shape, (3, 2))
+        self.assertEqual(generator.embed_texts([]).shape, (0, 2))
+        self.assertEqual([len(batch) for batch in embedder.generic_batches], [1, 2, 1])
+
+        generated = generator.embed_query("another question")
+        self.assertEqual(len(generated.ids), 1)
+        self.assertEqual(str(UUID(generated.ids[0])), generated.ids[0])
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            EmbeddingGenerator(embedder, batch_size=0)
+
+    def test_embedding_generator_rejects_dimensions_that_change_between_batches(self):
+        class ChangingDimensionEmbedder:
+            def __init__(self):
+                self.calls = 0
+
+            def embed(self, texts):
+                self.calls += 1
+                dimensions = 2 if self.calls == 1 else 3
+                return np.ones((len(texts), dimensions), dtype=np.float32)
+
+        generator = EmbeddingGenerator(
+            ChangingDimensionEmbedder(),
+            batch_size=1,
+        )
+        with self.assertRaisesRegex(EmbeddingError, "dimensions changed"):
+            generator.embed_texts(["first", "second"])
+
+    def test_sentence_transformer_embedder_uses_task_specific_encoders(self):
+        class FakeModel:
+            max_seq_length = 384
+
+            def __init__(self):
+                self.document_calls = []
+                self.query_calls = []
+
+            def encode(self, texts, **_kwargs):
+                return np.ones((len(texts), 2), dtype=np.float32)
+
+            def encode_document(self, texts, **_kwargs):
+                self.document_calls.extend(texts)
+                return np.asarray([[1.0, 0.0] for _ in texts], dtype=np.float32)
+
+            def encode_query(self, texts, **_kwargs):
+                self.query_calls.extend(texts)
+                return np.asarray([[0.0, 1.0] for _ in texts], dtype=np.float32)
+
+        model = FakeModel()
+        tokenizer = TokenizerEngine(
+            DEFAULT_EMBEDDING_MODEL,
+            tokenizer=FakeTokenizer(),
+        )
+        loader = ModelLoader(
+            model_factory=lambda *_args, **_kwargs: model,
+            torch_module=types.SimpleNamespace(
+                cuda=types.SimpleNamespace(is_available=lambda: False)
+            ),
+        )
+        embedder = SentenceTransformerEmbedder(
+            tokenizer_engine=tokenizer,
+            model_loader=loader,
+            expected_dimensions=2,
+        )
+
+        document_vectors = embedder.embed_documents(["document text"])
+        query_vectors = embedder.embed_queries(["query text"])
+
+        self.assertEqual(document_vectors.shape, (1, 2))
+        self.assertEqual(query_vectors.shape, (1, 2))
+        self.assertEqual(model.document_calls, ["document text"])
+        self.assertEqual(model.query_calls, ["query text"])
+
     def test_model_loader_resolves_hardware_loads_tokenizer_and_reuses_instance(self):
         class FakeCuda:
             @staticmethod

@@ -94,6 +94,18 @@ class SentenceTransformerEmbedder:
         return self.expected_dimensions
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:
+        """Generate general-purpose vectors, preserving the legacy API."""
+        return self._embed(texts, task="generic")
+
+    def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
+        """Generate document vectors using the model's document encoder if available."""
+        return self._embed(texts, task="document")
+
+    def embed_queries(self, texts: Sequence[str]) -> np.ndarray:
+        """Generate query vectors using the model's query encoder if available."""
+        return self._embed(texts, task="query")
+
+    def _embed(self, texts: Sequence[str], task: str) -> np.ndarray:
         if not texts:
             return np.zeros((0, 0), dtype=np.float32)
 
@@ -133,7 +145,14 @@ class SentenceTransformerEmbedder:
         model_texts = tokenized.texts
 
         try:
-            vectors = self.model.encode(
+            encoder_name = {
+                "document": "encode_document",
+                "query": "encode_query",
+            }.get(task)
+            encoder = getattr(self.model, encoder_name, None) if encoder_name else None
+            if not callable(encoder):
+                encoder = self.model.encode
+            vectors = encoder(
                 model_texts,
                 batch_size=self.batch_size,
                 convert_to_numpy=True,
