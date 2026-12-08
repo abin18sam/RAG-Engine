@@ -19,6 +19,9 @@ from rag_ingestion import (
     InputValidator,
     BatchProcessingError,
     BatchProcessor,
+    EmbeddingValidationError,
+    EmbeddingValidator,
+    GeneratedEmbeddingBatch,
     NumpyStore,
     RAGEngine,
     VectorProcessor,
@@ -174,6 +177,132 @@ class IngestionTests(unittest.TestCase):
 
         with self.assertRaisesRegex(EmbeddingError, "Zero-length"):
             EmbeddingGenerator(ZeroEmbedder()).embed_text("some text")
+
+    def test_embedding_validator_checks_complete_document_mapping_and_model(self):
+        document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ids = [
+            "11111111-1111-4111-8111-111111111111",
+            "22222222-2222-4222-8222-222222222222",
+        ]
+        batch = GeneratedEmbeddingBatch(
+            input_type="document",
+            vectors=np.asarray([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+            ids=ids,
+            document_ids=[document_id, document_id],
+            metadata=[
+                {"chunk_id": item_id, "document_id": document_id}
+                for item_id in ids
+            ],
+            model_name="test-model",
+            model_revision="revision-1",
+        )
+        validator = EmbeddingValidator(
+            expected_dimensions=2,
+            expected_model_name="test-model",
+            expected_model_revision="revision-1",
+        )
+
+        report = validator.validate(
+            batch,
+            expected_ids=ids,
+            expected_document_ids=[document_id, document_id],
+        )
+
+        self.assertEqual(report.status, "validated")
+        self.assertTrue(report.dimension_valid)
+        self.assertTrue(report.model_valid)
+        self.assertTrue(report.batch_valid)
+        self.assertTrue(report.mapping_valid)
+        self.assertEqual(report.to_dict()["status"], "validated")
+
+    def test_embedding_validator_reports_invalid_values_model_and_mapping(self):
+        batch = GeneratedEmbeddingBatch(
+            input_type="document",
+            vectors=np.asarray([[float("nan"), float("inf")]], dtype=np.float32),
+            ids=["actual-id"],
+            document_ids=["actual-document"],
+            metadata=[{"chunk_id": "different-id", "document_id": "other-document"}],
+            model_name="unexpected-model",
+            model_revision=None,
+        )
+        validator = EmbeddingValidator(
+            expected_dimensions=3,
+            expected_model_name="expected-model",
+        )
+
+        report = validator.validate(
+            batch,
+            expected_ids=["expected-id"],
+            expected_document_ids=["expected-document"],
+        )
+
+        self.assertEqual(report.status, "invalid")
+        self.assertFalse(report.dimension_valid)
+        self.assertFalse(report.nan_valid)
+        self.assertFalse(report.infinity_valid)
+        self.assertFalse(report.model_valid)
+        self.assertFalse(report.batch_valid)
+        self.assertFalse(report.mapping_valid)
+        with self.assertRaises(EmbeddingValidationError) as raised:
+            report.raise_for_invalid()
+        self.assertIs(raised.exception.report, report)
+
+    def test_embedding_validator_detects_null_and_zero_vector_batches(self):
+        validator = EmbeddingValidator(expected_dimensions=2)
+        base = {
+            "input_type": "document",
+            "ids": ["chunk-id"],
+            "document_ids": ["document-id"],
+            "metadata": [
+                {"chunk_id": "chunk-id", "document_id": "document-id"}
+            ],
+        }
+        missing = validator.validate(
+            GeneratedEmbeddingBatch(
+                vectors=np.asarray([None], dtype=object),
+                **base
+            )
+        )
+        zero = validator.validate(
+            GeneratedEmbeddingBatch(
+                vectors=np.zeros((1, 2), dtype=np.float32),
+                **base
+            )
+        )
+        empty = validator.validate(
+            GeneratedEmbeddingBatch(
+                vectors=np.zeros((0, 2), dtype=np.float32),
+                input_type=base["input_type"],
+                ids=base["ids"],
+                document_ids=base["document_ids"],
+                metadata=base["metadata"],
+            )
+        )
+
+        self.assertFalse(missing.null_valid)
+        self.assertFalse(missing.batch_valid)
+        self.assertFalse(zero.zero_vector_valid)
+        self.assertEqual(zero.status, "invalid")
+        self.assertFalse(empty.null_valid)
+        self.assertFalse(empty.batch_valid)
+
+    def test_embedding_generator_enforces_embedding_validator(self):
+        class FakeEmbedder:
+            model_name = "actual-model"
+            embedding_dimension = 2
+
+            def embed(self, texts):
+                return np.ones((len(texts), 2), dtype=np.float32)
+
+        generator = EmbeddingGenerator(
+            FakeEmbedder(),
+            embedding_validator=EmbeddingValidator(
+                expected_model_name="different-model"
+            ),
+        )
+
+        with self.assertRaisesRegex(EmbeddingValidationError, "model valid failed"):
+            generator.embed_query("test query", query_id="query-1")
 
     def test_batch_processor_tracks_order_progress_and_document_metadata(self):
         class FakeEmbedder:

@@ -5,6 +5,11 @@ from .input_manager import EmbeddingBatch, EmbeddingText, InputManager
 from .input_validator import InputValidator
 from .chunk_manager import ChunkManager
 from .embedding_generator import EmbeddingGenerator, GeneratedEmbeddingBatch
+from .embedding_validator import (
+    EmbeddingValidationError,
+    EmbeddingValidationReport,
+    EmbeddingValidator,
+)
 from .vector_processor import VectorProcessor
 from .batch_processor import (
     BatchProcessingError,
@@ -39,6 +44,9 @@ __all__ = [
     "Embedder",
     "EmbeddingGenerator",
     "GeneratedEmbeddingBatch",
+    "EmbeddingValidationError",
+    "EmbeddingValidationReport",
+    "EmbeddingValidator",
     "VectorProcessor",
     "BatchProcessingError",
     "BatchProcessingResult",

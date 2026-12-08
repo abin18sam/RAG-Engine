@@ -52,6 +52,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
 | `rag_ingestion/embedding_generator.py` | Generate batched document/query vectors while preserving chunk, document, and query IDs |
 | `rag_ingestion/vector_processor.py` | Standardize vector dtype and layout; validate dimensions, finite values, and zero vectors |
+| `rag_ingestion/embedding_validator.py` | Validate embedding dimensions, values, model identity, batch completeness, and input mapping |
 | `rag_ingestion/batch_processor.py` | Track batch progress, retry failed batches, and recover partial results |
 | `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
 | `rag_ingestion/model_loader.py` | Initialize pretrained models, associated tokenizers, devices, dimensions, and readiness once |
@@ -256,6 +257,26 @@ generator = EmbeddingGenerator(
 )
 result = generator.embed_documents(chunks)
 print(result.vectors.dtype, result.vectors.shape)
+```
+
+For Step 10, each document or query batch returned by `EmbeddingGenerator` is
+also checked for valid dimensions and values, model identity, batch completeness,
+and vector-to-input mapping. Invalid batches raise `EmbeddingValidationError`
+with a report containing each check's result. To inspect a report explicitly:
+
+```python
+from rag_ingestion import EmbeddingValidator
+
+report = EmbeddingValidator(
+    expected_dimensions=768,
+    expected_model_name=document_vectors.model_name,
+).validate(
+    document_vectors,
+    expected_ids=document_vectors.ids,
+    expected_document_ids=document_vectors.document_ids,
+)
+print(report.to_dict())
+report.raise_for_invalid()
 ```
 
 For Step 8 batch management, create a processor around the same generator:

@@ -9,6 +9,7 @@ import numpy as np
 from .input_manager import EmbeddingText, InputManager
 from .interfaces import Embedder
 from .models import Chunk, EmbeddingError
+from .embedding_validator import EmbeddingValidator
 from .vector_processor import VectorProcessor
 
 
@@ -32,6 +33,7 @@ class EmbeddingGenerator:
         input_manager: Optional[InputManager] = None,
         batch_size: Optional[int] = None,
         vector_processor: Optional[VectorProcessor] = None,
+        embedding_validator: Optional[EmbeddingValidator] = None,
     ):
         self.embedder = embedder
         self.input_manager = input_manager or InputManager()
@@ -50,9 +52,28 @@ class EmbeddingGenerator:
             vector_processor, VectorProcessor
         ):
             raise TypeError("vector_processor must be a VectorProcessor")
+        if embedding_validator is not None and not isinstance(
+            embedding_validator, EmbeddingValidator
+        ):
+            raise TypeError("embedding_validator must be an EmbeddingValidator")
         self.batch_size = configured_batch_size
         self.vector_processor = vector_processor or VectorProcessor(
             normalize_embeddings=False
+        )
+        model_name = getattr(self.embedder, "model_name", None)
+        model_revision = getattr(self.embedder, "revision", None)
+        self.embedding_validator = embedding_validator or EmbeddingValidator(
+            expected_dimensions=self._expected_dimensions(),
+            expected_model_name=(
+                model_name
+                if isinstance(model_name, str) and model_name.strip()
+                else None
+            ),
+            expected_model_revision=(
+                model_revision
+                if isinstance(model_revision, str) and model_revision.strip()
+                else None
+            ),
         )
 
     def embed_text(self, text: str) -> np.ndarray:
@@ -170,7 +191,7 @@ class EmbeddingGenerator:
             if vector_batches
             else np.zeros((0, dimensions), dtype=np.float32)
         )
-        return GeneratedEmbeddingBatch(
+        result = GeneratedEmbeddingBatch(
             input_type=input_type,
             vectors=vectors,
             ids=list(item_ids),
@@ -179,6 +200,13 @@ class EmbeddingGenerator:
             model_name=getattr(self.embedder, "model_name", None),
             model_revision=getattr(self.embedder, "revision", None),
         )
+        report = self.embedding_validator.validate(
+            result,
+            expected_ids=item_ids,
+            expected_document_ids=document_ids,
+        )
+        report.raise_for_invalid()
+        return result
 
     def _encode(self, texts: Sequence[str], task: str) -> np.ndarray:
         method_name = {
