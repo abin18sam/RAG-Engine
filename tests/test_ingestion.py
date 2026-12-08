@@ -17,6 +17,8 @@ from rag_ingestion import (
     IngestionConfig,
     InputManager,
     InputValidator,
+    BatchProcessingError,
+    BatchProcessor,
     NumpyStore,
     RAGEngine,
 )
@@ -128,6 +130,218 @@ class FakeTokenizer:
 
 
 class IngestionTests(unittest.TestCase):
+    def test_batch_processor_tracks_order_progress_and_document_metadata(self):
+        class FakeEmbedder:
+            embedding_dimension = 2
+
+            def __init__(self):
+                self.calls = []
+
+            def embed(self, texts):
+                self.calls.append(list(texts))
+                return np.asarray(
+                    [[float(index + 1), 0.0] for index, _ in enumerate(texts)],
+                    dtype=np.float32,
+                )
+
+        embedder = FakeEmbedder()
+        processor = BatchProcessor(
+            EmbeddingGenerator(embedder),
+            batch_size=2,
+            max_attempts=1,
+            backoff_seconds=0,
+        )
+        document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        chunks = [
+            {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "document_id": document_id,
+                "text": "first chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 0,
+            },
+            {
+                "id": "22222222-2222-4222-8222-222222222222",
+                "document_id": document_id,
+                "text": "second chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 1,
+            },
+            {
+                "id": "33333333-3333-4333-8333-333333333333",
+                "document_id": document_id,
+                "text": "third chunk",
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": 2,
+            },
+        ]
+        progress = []
+
+        result = processor.process_documents(chunks, on_progress=progress.append)
+
+        self.assertEqual(embedder.calls, [
+            ["first chunk", "second chunk"],
+            ["third chunk"],
+        ])
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.vectors.shape, (3, 2))
+        self.assertEqual(result.ids, [chunk["id"] for chunk in chunks])
+        self.assertEqual(result.document_ids, [document_id] * 3)
+        self.assertEqual(result.metadata[2]["position"], 2)
+        self.assertEqual(
+            [(entry.completed_batches, entry.completed_items) for entry in progress],
+            [(1, 2), (2, 3)],
+        )
+        self.assertEqual(progress[-1].status, "completed")
+
+    def test_batch_processor_retries_and_recovers_only_failed_batches(self):
+        class FlakyEmbedder:
+            embedding_dimension = 2
+
+            def __init__(self):
+                self.fail_on_third = True
+                self.calls = []
+
+            def embed(self, texts):
+                self.calls.append(list(texts))
+                if self.fail_on_third and "third" in texts:
+                    raise RuntimeError("temporary model error")
+                return np.asarray(
+                    [[float(ord(text[0])), 1.0] for text in texts],
+                    dtype=np.float32,
+                )
+
+        embedder = FlakyEmbedder()
+        processor = BatchProcessor(
+            EmbeddingGenerator(embedder),
+            batch_size=2,
+            max_attempts=2,
+            backoff_seconds=0,
+        )
+        texts = ["first", "second", "third", "fourth"]
+        initial = processor.process_texts(texts)
+
+        self.assertEqual(initial.status, "partial")
+        self.assertEqual(initial.completed_batches, 1)
+        self.assertEqual(initial.failed_batches, 1)
+        self.assertEqual(initial.failures[0].batch_index, 2)
+        self.assertEqual(initial.failures[0].attempts, 2)
+        self.assertEqual(initial.completed_items, 2)
+        self.assertEqual(len(embedder.calls), 3)
+        with self.assertRaises(BatchProcessingError) as raised:
+            initial.raise_for_failures()
+        self.assertIs(raised.exception.result, initial)
+        with self.assertRaisesRegex(ValueError, "content differs"):
+            processor.retry_failed(initial, ["first", "second", "changed", "fourth"])
+
+        embedder.fail_on_third = False
+        recovered = processor.retry_failed(initial, texts)
+
+        self.assertEqual(len(embedder.calls), 4)
+        self.assertEqual(recovered.status, "completed")
+        self.assertEqual(recovered.completed_batches, 2)
+        self.assertEqual(recovered.failed_batches, 0)
+        self.assertEqual(recovered.ids, recovered.input_ids)
+        self.assertEqual(
+            recovered.vectors[:, 0].tolist(),
+            [float(ord(text[0])) for text in texts],
+        )
+
+        config = IngestionConfig(
+            embedding_batch_size=2,
+            max_retries=4,
+            backoff_seconds=0,
+        )
+        configured = BatchProcessor(EmbeddingGenerator(embedder), config=config)
+        self.assertEqual(configured.batch_size, 2)
+        self.assertEqual(configured.max_attempts, 4)
+
+    def test_batch_processor_recovers_failed_document_batch(self):
+        class FlakyDocumentEmbedder:
+            embedding_dimension = 2
+
+            def __init__(self):
+                self.fail_on_third = True
+                self.calls = []
+
+            def embed(self, texts):
+                raise AssertionError("document task-specific encoder should be used")
+
+            def embed_documents(self, texts):
+                self.calls.append(list(texts))
+                if self.fail_on_third and any("third" in text for text in texts):
+                    raise RuntimeError("temporary document embedding error")
+                return np.asarray(
+                    [[float(ord(text[0])), 1.0] for text in texts],
+                    dtype=np.float32,
+                )
+
+        embedder = FlakyDocumentEmbedder()
+        processor = BatchProcessor(
+            EmbeddingGenerator(embedder),
+            batch_size=2,
+            max_attempts=1,
+            backoff_seconds=0,
+        )
+        document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        texts = ["first", "second", "third", "fourth"]
+        chunks = [
+            {
+                "id": str(UUID(int=index + 1)),
+                "document_id": document_id,
+                "text": text,
+                "metadata": {"source": "guide.txt", "document_id": document_id},
+                "position": index,
+            }
+            for index, text in enumerate(texts)
+        ]
+
+        partial = processor.process_documents(chunks)
+        self.assertEqual(partial.status, "partial")
+        self.assertEqual(partial.ids, [chunk["id"] for chunk in chunks[:2]])
+        self.assertEqual(partial.failed_item_ids, [chunk["id"] for chunk in chunks[2:]])
+
+        embedder.fail_on_third = False
+        recovered = processor.retry_failed(partial, chunks)
+
+        self.assertEqual(recovered.status, "completed")
+        self.assertEqual(recovered.ids, [chunk["id"] for chunk in chunks])
+        self.assertEqual(recovered.document_ids, [document_id] * 4)
+        self.assertEqual(
+            [metadata["source"] for metadata in recovered.metadata],
+            ["guide.txt"] * 4,
+        )
+        self.assertEqual(len(embedder.calls), 3)
+
+    def test_batch_processor_validates_duplicate_ids_before_embedding(self):
+        class FakeEmbedder:
+            def __init__(self):
+                self.calls = 0
+
+            def embed(self, texts):
+                self.calls += 1
+                return np.ones((len(texts), 2), dtype=np.float32)
+
+        embedder = FakeEmbedder()
+        processor = BatchProcessor(
+            EmbeddingGenerator(embedder),
+            batch_size=1,
+            max_attempts=1,
+            backoff_seconds=0,
+        )
+        document_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        duplicate = {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "document_id": document_id,
+            "text": "same identifier",
+            "metadata": {"source": "guide.txt", "document_id": document_id},
+        }
+
+        with self.assertRaisesRegex(ValueError, "duplicate chunk ID"):
+            processor.process_documents([duplicate, dict(duplicate)])
+
+        self.assertEqual(embedder.calls, 0)
+
     def test_embedding_generator_batches_documents_and_preserves_chunk_identity(self):
         class FakeEmbedder:
             model_name = "fake-model"

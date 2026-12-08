@@ -51,6 +51,11 @@ class EmbeddingGenerator:
         vectors = self.embed_texts([text])
         return vectors[0]
 
+    @property
+    def embedding_dimension(self) -> Optional[int]:
+        """Return the embedder's declared vector width when it is available."""
+        return self._expected_dimensions()
+
     def embed_texts(self, texts: Sequence[str]) -> np.ndarray:
         """Embed arbitrary text inputs in bounded batches."""
         if isinstance(texts, (str, bytes)):

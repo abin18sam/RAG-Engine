@@ -5,6 +5,13 @@ from .input_manager import EmbeddingBatch, EmbeddingText, InputManager
 from .input_validator import InputValidator
 from .chunk_manager import ChunkManager
 from .embedding_generator import EmbeddingGenerator, GeneratedEmbeddingBatch
+from .batch_processor import (
+    BatchProcessingError,
+    BatchProcessingResult,
+    BatchProgress,
+    BatchProcessor,
+    FailedBatch,
+)
 from .embeddings import SentenceTransformerEmbedder
 from .engine import RAGEngine
 from .interfaces import Embedder, VectorStore
@@ -31,6 +38,11 @@ __all__ = [
     "Embedder",
     "EmbeddingGenerator",
     "GeneratedEmbeddingBatch",
+    "BatchProcessingError",
+    "BatchProcessingResult",
+    "BatchProgress",
+    "BatchProcessor",
+    "FailedBatch",
     "Hit",
     "IngestionConfig",
     "EmbeddingBatch",

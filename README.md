@@ -51,6 +51,7 @@ optional step used to generate answers from retrieved context.
 | `rag_ingestion/context_manager.py` | Preserve chunk order, neighbors, and Markdown headings |
 | `rag_ingestion/embeddings.py` | Sentence Transformer vectors and input preprocessing |
 | `rag_ingestion/embedding_generator.py` | Generate batched document/query vectors while preserving chunk, document, and query IDs |
+| `rag_ingestion/batch_processor.py` | Track batch progress, retry failed batches, and recover partial results |
 | `rag_ingestion/model_manager.py` | Register, configure, load, select, switch, and unload embedding models |
 | `rag_ingestion/model_loader.py` | Initialize pretrained models, associated tokenizers, devices, dimensions, and readiness once |
 | `rag_ingestion/tokenizer_engine.py` | Model-compatible token IDs, attention masks, batching, padding, and token-limit handling |
@@ -235,6 +236,32 @@ Sentence Transformers' `encode_document()` and `encode_query()` when available,
 falling back to `encode()` for older versions and compatible models. The
 generator validates vector shapes and dimensions, batches inputs, and returns
 the vectors together with their IDs and metadata.
+
+For Step 8 batch management, create a processor around the same generator:
+
+```python
+from rag_ingestion import BatchProcessor, EmbeddingGenerator
+
+generator = EmbeddingGenerator(engine.embedder)
+processor = BatchProcessor(generator, config=config)
+result = processor.process_documents(chunks, on_progress=print)
+
+print(result.status, result.completed_batches, result.failed_batches)
+if result.failures:
+    # Retry only failed batches, using the original input sequence.
+    result = processor.retry_failed(result, chunks)
+result.raise_for_failures()
+```
+
+The processor validates the full document request before splitting it into
+batches, preserving duplicate-ID checks across batch boundaries. It reports
+progress and per-batch errors, retries each batch using the configured retry
+count and backoff, and returns successful vectors in original input order.
+`retry_failed()` requires the unchanged original inputs and retries only
+previously failed batches. `process_texts()` offers the same workflow for
+unstructured text. A partial result is explicit through its `status`,
+`failures`, and `failed_item_ids`; call `raise_for_failures()` when failures
+should fail the caller while still exposing the partial result on the exception.
 
 The facade embeds documents and queries, then ranks matches by cosine
 similarity. The model is trained for sentence-level similarity tasks and maps
